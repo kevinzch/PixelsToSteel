@@ -176,15 +176,30 @@ function renderRecordsModal() {
 // =========================================================
 // Grind Selector & Modal Event Bindings
 // =========================================================
+function forceReleaseDrag() {
+  if (dragState.pointerId !== null) {
+    try {
+      mainCanvas.releasePointerCapture(dragState.pointerId);
+    } catch (_) {
+      // ignore if capture already released
+    }
+  }
+  dragState.active = false;
+  dragState.pointerId = null;
+}
+
 document.querySelectorAll('.grind-pill').forEach((btn) => {
   btn.addEventListener('click', () => {
     const g = btn.getAttribute('data-grind');
     const meta = GRIND_DEFS[g];
     if (!meta) return;
 
+    forceReleaseDrag();
     physics.setGrind(g);
     studio.knifeMesh.setGrind(g);
+    studio.sliceManager.resetActive();
     studio.potatoMesh.updateCutProfile(physics.wallX, null, null);
+    sound.updateCutting(0, 0, 0, false);
     resultBanner.classList.add('hidden');
 
     updateActiveGrindUI();
@@ -217,13 +232,16 @@ btnClearRecords.addEventListener('click', () => {
 });
 
 function handleNextCut(newPotato = false) {
+  forceReleaseDrag();
   if (newPotato || physics.wallX >= 22) {
     studio.sliceManager.clearAll();
     physics.resetForNextCut(true);
     if (newPotato) showToast('已换上一颗完整新鲜的半切土豆！');
   } else {
+    studio.sliceManager.resetActive();
     physics.resetForNextCut(false);
   }
+  sound.updateCutting(0, 0, 0, false);
   studio.potatoMesh.updateCutProfile(physics.wallX, null, null);
   resultBanner.classList.add('hidden');
   updateHudTelemetry();
@@ -235,15 +253,15 @@ btnSquarePotato.addEventListener('click', () => handleNextCut(false));
 btnNewPotato.addEventListener('click', () => handleNextCut(true));
 
 // =========================================================
-// Freehand 2D Pointer Drag Controls (Grab-Offset Anywhere)
+// Freehand 2D Pointer Drag Controls (Virtual Hand Coupling)
 // =========================================================
 const dragState = {
   active: false,
   pointerId: null,
   startPxX: 0,
   startPxY: 0,
-  startTipXMm: 0,
-  startTipYMm: 0
+  startHandXMm: 0,
+  startHandYMm: 0
 };
 
 mainCanvas.addEventListener('pointerdown', (e) => {
@@ -256,8 +274,9 @@ mainCanvas.addEventListener('pointerdown', (e) => {
   dragState.pointerId = e.pointerId;
   dragState.startPxX = e.clientX;
   dragState.startPxY = e.clientY;
-  dragState.startTipXMm = physics.tipXMm;
-  dragState.startTipYMm = physics.tipYMm;
+  dragState.startHandXMm = physics.tipXMm;
+  dragState.startHandYMm = physics.tipYMm;
+  physics.setTargetTip(physics.tipXMm, physics.tipYMm);
   requestRender();
 });
 
@@ -269,14 +288,14 @@ mainCanvas.addEventListener('pointermove', (e) => {
   const dyPx = e.clientY - dragState.startPxY;
   const { dxMm, dyMm } = studio.screenDeltaToMm(dxPx, dyPx);
 
-  physics.setTargetTip(dragState.startTipXMm + dxMm, dragState.startTipYMm + dyMm);
+  physics.setTargetTip(dragState.startHandXMm + dxMm, dragState.startHandYMm + dyMm);
   requestRender();
 });
 
 function stopDrag(e) {
   if (dragState.pointerId === e.pointerId) {
-    dragState.active = false;
-    dragState.pointerId = null;
+    forceReleaseDrag();
+    physics.releaseHand();
     requestRender();
   }
 }
@@ -287,10 +306,12 @@ mainCanvas.addEventListener('pointercancel', stopDrag);
 // Physics Callbacks & Telemetry Sync
 // =========================================================
 const physicsCallbacks = {
-  onSliceMove(speedMmS) {
-    sound.playSliceHiss(speedMmS);
+  onSkinBite() {
+    sound.playSkinBite();
   },
   onSuccess(outcome) {
+    forceReleaseDrag();
+    sound.updateCutting(0, 0, 0, false);
     sound.playBoardTap();
     const { isNewBest } = recordStore.recordSuccess(
       outcome.grindId,
@@ -317,17 +338,17 @@ const physicsCallbacks = {
 
     let releaseNote = '';
     if (outcome.clingsToBlade) {
-      releaseNote = `${def.shortName}淀粉液膜使薄片短暂粘附在左侧刀面上，随后滑落菜板。`;
+      releaseNote = `${def.shortName}湿润淀粉液膜使柔韧薄片短暂贴附在刀面上，随后缓缓剥离落板。`;
     } else if (outcome.grindId === 'convex') {
-      releaseNote = '蛤刃凸磨外弧撬开薄片并引入空气，切片干脆脱离、几乎不粘刀！';
+      releaseNote = '蛤刃凸磨外弧自然顶开土豆片并引入空气，薄片柔韧离刀落板！';
     } else if (outcome.grindId === 'widebevel') {
-      releaseNote = '薄片越过镐线折角后直接向左侧弹离，干脆落向菜板！';
+      releaseNote = '薄片越过镐线折角后阻力骤降并自然脱附，柔顺铺落菜板！';
     } else if (outcome.grindId === 'sgrind') {
-      releaseNote = 'S型研磨空气凹槽让薄片悬空脱附，防粘效果极佳、几乎零拖拽！';
+      releaseNote = 'S型研磨空气凹槽让薄片悬空脱离，全程丝滑低阻、几乎零粘连！';
     } else if (outcome.grindId === 'singlebevel') {
-      releaseNote = '单面片刃里漉凹面有效减小接触面积，薄片顺畅离刀落板！';
+      releaseNote = '单面片刃里漉气室有效减少接触面积，薄片顺畅离刀落板！';
     } else {
-      releaseNote = '切片较厚，自重直接倒向菜板左侧。';
+      releaseNote = '切片较厚，自重平稳倾倒在桧木菜板上。';
     }
 
     resultDesc.textContent = `切面均匀度 ±${outcome.uniformityMm.toFixed(2)} mm。${releaseNote}`;
@@ -336,12 +357,13 @@ const physicsCallbacks = {
     requestRender();
   },
   onFail(outcome) {
-    sound.playSnap();
+    forceReleaseDrag();
+    sound.updateCutting(0, 0, 0, false);
+    sound.playTear();
     recordStore.recordAttemptFailure(outcome.grindId);
 
     studio.potatoMesh.updateCutProfile(physics.wallX, null, outcome.notchPath);
-    studio.potatoMesh.spawnSliceBurst(physics.tipXMm, physics.tipYMm, 8);
-    studio.sliceManager.spawnBrokenSlice(physics.wallX, outcome.notchPath);
+    studio.sliceManager.spawnBrokenSlice(physics.wallX, outcome.notchPath, outcome.grindId);
 
     const pct = Math.round(outcome.progress * 100);
     resultTitle.textContent = `${outcome.tag}（完成度 ${pct}%）`;
@@ -369,7 +391,7 @@ function updateHudTelemetry() {
     aiming: dragState.active ? '对准入刀位置中' : '悬停待命',
     cutting: `下切中 ${Math.round(physics.progress * 100)}%`,
     success: '切片完成',
-    snapped: '中途断片'
+    snapped: '薄片撕裂'
   };
   footerPhase.textContent = phaseMap[physics.phase] || '';
 
@@ -379,18 +401,16 @@ function updateHudTelemetry() {
   stressFill.style.background =
     stressPct >= 70 ? 'var(--danger)' : stressPct >= 40 ? 'var(--warning)' : 'var(--success)';
 
-  const cfg = physics.grindDef.physics;
-  const spd = Math.round(physics.vDownMmS);
-  const spdLimit = physics.grindId === 'hollow' && physics.progress > 0.62 ? 40 : cfg.maxSpeedMmS;
-  telemetrySpeed.textContent = spd > spdLimit ? `${spd} mm/s!` : `${spd} mm/s`;
-  telemetrySpeed.style.color = spd > spdLimit ? 'var(--danger)' : 'var(--text-ink)';
+  const resPct = physics.phase === 'cutting' ? Math.round(physics.resistance * 100) : 0;
+  telemetrySpeed.textContent = `${resPct}%`;
+  telemetrySpeed.style.color = resPct > 72 ? 'var(--warning)' : 'var(--text-ink)';
 
-  const sucPct = physics.phase === 'cutting' ? Math.min(100, Math.round((physics.suction / 1.6) * 100)) : 0;
+  const sucPct = physics.phase === 'cutting' ? Math.min(100, Math.round((physics.suction / 1.55) * 100)) : 0;
   telemetrySuction.textContent = `${sucPct}%`;
   telemetrySuction.style.color = sucPct > 65 ? 'var(--warning)' : 'var(--text-ink)';
 
   telemetryBend.textContent = physics.phase === 'cutting' ? `±${physics.bendDeviationMm.toFixed(2)}mm` : '--';
-  telemetryBend.style.color = physics.bendDeviationMm > 0.25 ? 'var(--danger)' : 'var(--text-ink)';
+  telemetryBend.style.color = physics.bendDeviationMm > 0.45 ? 'var(--danger)' : 'var(--text-ink)';
 }
 
 // =========================================================
@@ -426,17 +446,26 @@ function animate(now) {
     accumulator -= FIXED_DT;
   }
 
+  sound.updateCutting(
+    physics.vDownMmS,
+    physics.suction,
+    physics.resistance,
+    physics.phase === 'cutting'
+  );
+
   if (physics.phase === 'cutting') {
     studio.potatoMesh.updateCutProfile(physics.wallX, physics.cutPath, null);
     studio.sliceManager.updateActiveCut(
+      frameDt,
       physics.wallX,
       physics.cutPath,
+      physics.tipXMm,
       physics.tipYMm,
+      physics.velYMmS,
       physics.avgCurrentThicknessMm,
       physics.grindId
     );
   }
-  const dropletsActive = studio.potatoMesh.updateDroplets(frameDt, physics);
   studio.sliceManager.update(frameDt, physics.tipXMm, physics.tipYMm);
   studio.knifeMesh.updateVisualState(
     physics.tipXMm,
@@ -444,18 +473,31 @@ function animate(now) {
     physics.submergedDepthMm,
     physics.stress
   );
+  studio.updateHandGuide(
+    physics.tipXMm,
+    physics.tipYMm,
+    physics.handXMm,
+    physics.handYMm,
+    dragState.active && physics.phase === 'cutting'
+  );
   const cameraSettling = studio.updateCameras(physics.wallX, physics.tipYMm);
   studio.renderFrame();
 
   updateHudTelemetry();
 
+  const physicsMoving =
+    (physics.phase === 'aiming' || physics.phase === 'cutting') &&
+    (physics.handLagMm > 0.04 ||
+      Math.abs(physics.velYMmS) > 0.25 ||
+      Math.abs(physics.velXMmS) > 0.25 ||
+      physics.vDownMmS > 0.5 ||
+      physics.stress > 0.01);
+
   const shouldContinue =
     dragState.active ||
-    dropletsActive ||
     studio.sliceManager.fallingState !== null ||
     cameraSettling ||
-    ((physics.phase === 'aiming' || physics.phase === 'cutting') &&
-      (physics.vDownMmS > 0.5 || physics.stress > 0.01));
+    physicsMoving;
 
   renderRequested = false;
   if (shouldContinue || renderRequested) {

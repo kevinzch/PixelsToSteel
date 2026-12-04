@@ -140,7 +140,7 @@ export class StudioScene {
     const key = new THREE.DirectionalLight(0xfff0d4, 1.75);
     key.position.set(58, 128, 86);
     key.castShadow = true;
-    key.shadow.mapSize.set(2048, 2048);
+    key.shadow.mapSize.set(1024, 1024);
     key.shadow.camera.near = 25;
     key.shadow.camera.far = 320;
     const d = 75;
@@ -242,6 +242,53 @@ export class StudioScene {
     const backdrop = new THREE.Mesh(new THREE.PlaneGeometry(900, 520), backdropMat);
     backdrop.position.set(16, 85, -260);
     this.scene.add(backdrop);
+
+    // Subtle virtual-coupling force lag indicator (shows tactile hand pull when blade resists in potato)
+    this.handGuideGroup = new THREE.Group();
+    const guideLineGeom = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 0, 21.6),
+      new THREE.Vector3(0, 0, 21.6)
+    ]);
+    this.handLineMat = new THREE.LineBasicMaterial({
+      color: 0x2c5282,
+      transparent: true,
+      opacity: 0.0
+    });
+    this.handGuideLine = new THREE.Line(guideLineGeom, this.handLineMat);
+    this.handGuideGroup.add(this.handGuideLine);
+
+    const dotGeom = new THREE.RingGeometry(0.42, 0.72, 20);
+    this.handDotMat = new THREE.MeshBasicMaterial({
+      color: 0x2c5282,
+      transparent: true,
+      opacity: 0.0,
+      side: THREE.DoubleSide,
+      depthTest: false
+    });
+    this.handGuideDot = new THREE.Mesh(dotGeom, this.handDotMat);
+    this.handGuideDot.position.z = 21.7;
+    this.handGuideGroup.add(this.handGuideDot);
+    this.handGuideGroup.visible = false;
+    this.scene.add(this.handGuideGroup);
+  }
+
+  updateHandGuide(tipX, tipY, handX, handY, showResistance) {
+    const clampedHandY = Math.max(0.2, handY);
+    const lag = Math.hypot(handX - tipX, clampedHandY - tipY);
+    if (!showResistance || lag < 0.85) {
+      this.handGuideGroup.visible = false;
+      return;
+    }
+    this.handGuideGroup.visible = true;
+    const alpha = Math.min(0.62, (lag - 0.85) * 0.14);
+    this.handLineMat.opacity = alpha * 0.85;
+    this.handDotMat.opacity = alpha;
+
+    const posAttr = this.handGuideLine.geometry.attributes.position;
+    posAttr.setXYZ(0, tipX, tipY, 21.6);
+    posAttr.setXYZ(1, handX, clampedHandY, 21.6);
+    posAttr.needsUpdate = true;
+    this.handGuideDot.position.set(handX, clampedHandY, 21.7);
   }
 
   resize() {
@@ -292,8 +339,9 @@ export class StudioScene {
       this.camTarget.x = centerX;
     }
 
-    this.contactShadow.position.x = wallX + (POTATO_W_MM - wallX) * 0.36;
-    this.contactShadow.scale.x = Math.max(0.35, (POTATO_W_MM - wallX) / POTATO_W_MM);
+    // Grounded contact shadow tracks strictly the immobile world potato [wallX .. POTATO_W_MM]
+    this.contactShadow.position.x = 0.5 * (wallX + POTATO_W_MM) - 3.5;
+    this.contactShadow.scale.x = Math.max(0.45, (POTATO_W_MM - wallX) / POTATO_W_MM);
     this.wetPatch.position.x = wallX + 10;
 
     // Low tabletop choil-shot perspective with slight right offset showing 3D russet flank & handle
@@ -323,12 +371,16 @@ export class StudioScene {
     this.renderer.setScissorTest(true);
 
     if (lCss > 0 && lPx <= wPx && lPx <= hPx) {
+      const prevGuide = this.handGuideGroup.visible;
+      this.handGuideGroup.visible = false;
+
       this.renderer.setViewport(0, this.height - lCss, lCss, lCss);
       this.renderer.setScissor(0, this.height - lCss, lCss, lCss);
       this.renderer.render(this.scene, this.macroCamera);
 
       this.loupeCtx.clearRect(0, 0, lPx, lPx);
       this.loupeCtx.drawImage(this.mainCanvas, 0, 0, lPx, lPx, 0, 0, lPx, lPx);
+      this.handGuideGroup.visible = prevGuide;
     }
 
     this.renderer.setViewport(0, 0, this.width, this.height);

@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>PixelsToSteel · 3D 厨刀研磨物理与切土豆模拟器</title>
+  <meta name="description" content="基于 Three.js 的刀截面正视（Choil-Shot）切土豆模拟器，还原全平磨淀粉液膜吸附、手抖断片力学与最薄切片极限挑战。" />
+  <link rel="stylesheet" href="./src/style.css" />
+</head>
+<body>
+  <div id="app">
+    <canvas id="gl-canvas" aria-label="3D 切土豆模拟画布"></canvas>
+
+    <!-- Top HUD Bar -->
+    <header id="top-hud">
+      <div id="grind-hud" class="hud-panel">
+        <div class="brand-row">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 3h10L12 21 7 3z"></path>
+            </svg>
+          </span>
+          <div class="brand-text">
+            <h1 id="app-title">PixelsToSteel · 切土豆模拟器</h1>
+            <p class="subtitle">刀截面正视 · 拖动 ▽ 自由上下左右控制</p>
+          </div>
+        </div>
+
+        <nav class="grind-pills" aria-label="研磨工艺选择">
+          <button id="grind-flat" type="button" class="grind-pill active" data-grind="flat">
+            <span>▽ 全平磨</span>
+          </button>
+          <button id="grind-hollow" type="button" class="grind-pill" data-grind="hollow">
+            <span>)( 凹磨</span>
+          </button>
+          <button id="grind-convex" type="button" class="grind-pill" data-grind="convex">
+            <span>◡ 蛤刃凸磨</span>
+          </button>
+          <button id="grind-widebevel" type="button" class="grind-pill" data-grind="widebevel">
+            <span>◿ 镐线宽切付</span>
+          </button>
+          <button id="grind-sgrind" type="button" class="grind-pill" data-grind="sgrind">
+            <span>§ S型研磨</span>
+          </button>
+          <button id="grind-singlebevel" type="button" class="grind-pill" data-grind="singlebevel">
+            <span>◺ 单面片刃</span>
+          </button>
+        </nav>
+
+        <div id="grind-trait-line" class="grind-trait-line">
+          <span>当前特性:</span>
+          <strong id="grind-trait-text">高吸附粘刀 · 零跑偏</strong>
+        </div>
+      </div>
+
+      <div id="top-right-hud">
+        <div class="top-actions">
+          <button id="btn-audio" type="button" class="hud-btn" aria-label="切换音效">
+            <span id="audio-icon">🔊</span>
+            <span id="audio-label">音效开</span>
+          </button>
+          <button id="btn-records" type="button" class="hud-btn hud-btn-records">
+            <span aria-hidden="true">🏆</span>
+            <span>最薄纪录</span>
+            <strong id="hud-best-value" class="mono-num">暂无</strong>
+          </button>
+        </div>
+
+        <aside id="telemetry-card" class="hud-panel telemetry-panel" aria-label="实时物理状态">
+          <div class="telemetry-row">
+            <span>薄片应力</span>
+            <strong id="telemetry-stress-pct" class="mono-num">0%</strong>
+          </div>
+          <div class="stress-track" aria-hidden="true">
+            <div id="stress-fill" class="stress-fill"></div>
+          </div>
+          <div class="telemetry-row">
+            <span>下切速度</span>
+            <strong id="telemetry-speed" class="mono-num">0 mm/s</strong>
+          </div>
+          <div class="telemetry-row">
+            <span>液膜吸附</span>
+            <strong id="telemetry-suction" class="mono-num">0%</strong>
+          </div>
+          <div class="telemetry-row">
+            <span>切缝偏移</span>
+            <strong id="telemetry-bend" class="mono-num">--</strong>
+          </div>
+        </aside>
+      </div>
+    </header>
+
+    <!-- Circular 4x Macro Optical Loupe -->
+    <section id="macro-loupe" aria-label="4倍刀尖微距放大镜">
+      <canvas id="loupe-canvas"></canvas>
+      <svg id="loupe-ruler" viewBox="0 0 100 100" aria-hidden="true"></svg>
+      <div class="loupe-caption">
+        <span class="loupe-tag">4× 微距</span>
+        <strong id="loupe-readout" class="mono-num">1.25 mm</strong>
+      </div>
+    </section>
+
+    <!-- Initial Drag Instruction Hint -->
+    <div id="drag-hint" class="drag-hint">
+      按住画面任意处拖动 <strong>▽ 刀截面</strong> ↕↔ 切下薄片（忌手抖别刀、忌过猛）
+    </div>
+
+    <!-- Floating Info Toast -->
+    <div id="toast-banner" class="toast-banner" role="status" aria-live="polite"></div>
+
+    <!-- Result / Failure Banner -->
+    <section id="result-banner" class="result-banner hidden" role="status" aria-live="polite">
+      <div class="result-info">
+        <div class="result-header">
+          <h2 id="result-title"></h2>
+          <span id="result-badge" class="result-badge"></span>
+        </div>
+        <p id="result-desc"></p>
+      </div>
+      <button id="btn-next-cut" type="button" class="primary-btn">继续切下一片</button>
+    </section>
+
+    <!-- Bottom Controls Bar -->
+    <footer id="bottom-bar">
+      <div class="status-group">
+        <span>刀尖距左壁: <strong id="footer-x" class="mono-num">1.25 mm</strong></span>
+        <span>剩余土豆宽: <strong id="footer-remain" class="mono-num">56.0 mm</strong></span>
+        <span>状态: <strong id="footer-phase">悬停待命</strong></span>
+      </div>
+      <div class="action-group">
+        <button id="btn-square-potato" type="button" class="hud-btn">削平切面</button>
+        <button id="btn-new-potato" type="button" class="hud-btn">换新土豆</button>
+      </div>
+    </footer>
+
+    <!-- Thinnest Slice Records Modal -->
+    <div id="records-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="records-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="records-title">🏆 各研磨工艺 · 最薄切片纪录榜</h2>
+          <button id="btn-close-modal" type="button" class="hud-btn">关闭</button>
+        </div>
+        <div id="records-body" class="modal-body"></div>
+        <div class="modal-footer">
+          <span class="muted-note">纪录本地保存 · 挑战稳定控速突破蝉翼极限</span>
+          <button id="btn-clear-records" type="button" class="danger-btn">重置纪录</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

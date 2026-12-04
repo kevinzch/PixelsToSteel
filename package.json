@@ -1,0 +1,18 @@
+{
+  "name": "pixels-to-steel",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "3D interactive chef knife grind & potato slicing simulator (V1 Full Flat Grind)",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 4173"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "vite": "^8.0.0"
+  }
+}

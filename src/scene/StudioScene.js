@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { POTATO_H_MM, POTATO_W_MM } from '../constants/grinds.js';
 import {
@@ -9,6 +8,7 @@ import {
   createSteelMaps,
   createKasumiMaps,
   createWalnutWoodMaps,
+  createContactShadowTexture,
   createWetBoardPatchTexture,
   createStudioBackdropTexture
 } from './ProceduralTextures.js';
@@ -30,7 +30,7 @@ export class StudioScene {
       preserveDrawingBuffer: true
     });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.98;
+    this.renderer.toneMappingExposure = 1.04;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -38,17 +38,15 @@ export class StudioScene {
     this.scene.background = new THREE.Color(0xdfd3c0);
     this.scene.fog = new THREE.Fog(0xd8cbb8, 340, 680);
 
-    // Metallic PBR reflection environment for multi-zone brushed steel blade
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    // True HDR 3D Studio Softbox Scene baked into PMREM for high-contrast brushed silver steel
+    this.envTarget = this._bakeHdrStudioEnvironment();
     this.scene.environment = this.envTarget.texture;
-    pmrem.dispose();
 
-    this.mainCamera = new THREE.PerspectiveCamera(21, 1, 10, 1200);
+    this.mainCamera = new THREE.PerspectiveCamera(25, 1, 10, 1200);
     this.macroCamera = new THREE.OrthographicCamera(-4.5, 4.5, 4.5, -4.5, 10, 400);
 
-    this.camDist = 352;
-    this.camTarget = new THREE.Vector3(12, 34, 0);
+    this.camDist = 336;
+    this.camTarget = new THREE.Vector3(11.2, 33, 0);
 
     this._setupLights();
     this._setupBoardAndBackdrop();
@@ -65,7 +63,7 @@ export class StudioScene {
     this.knifeMesh = new KnifeMesh(steelMaps, kasumiMaps, walnutMaps);
     this.scene.add(this.knifeMesh.group);
 
-    this.sliceManager = new SliceRibbonManager(this.scene);
+    this.sliceManager = new SliceRibbonManager(this.scene, fleshMaps);
 
     this.width = 800;
     this.height = 600;
@@ -73,24 +71,90 @@ export class StudioScene {
     this.resize();
   }
 
+  _bakeHdrStudioEnvironment() {
+    const envScene = new THREE.Scene();
+    const disposables = [];
+
+    const addBoxPanel = (geom, mat, px, py, pz, rx = 0, ry = 0) => {
+      const m = new THREE.Mesh(geom, mat);
+      m.position.set(px, py, pz);
+      m.rotation.set(rx, ry, 0);
+      envScene.add(m);
+      disposables.push(geom, mat);
+    };
+
+    // Satin gunmetal room interior (prevents black metal dropouts)
+    addBoxPanel(
+      new THREE.BoxGeometry(120, 80, 120),
+      new THREE.MeshBasicMaterial({ color: 0x383e4a, side: THREE.BackSide }),
+      0, 0, 0
+    );
+    // Front-Right Choil Softbox (HDR luminance 2.6)
+    addBoxPanel(
+      new THREE.PlaneGeometry(46, 42),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(0xfffdf8).multiplyScalar(2.6) }),
+      10, 8, 52, 0, Math.PI
+    );
+    // Cool Left-Front Rim Strip (HDR luminance 2.2) leaving dark negative-fill gap near x=-8
+    addBoxPanel(
+      new THREE.PlaneGeometry(18, 38),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(0xe6f0ff).multiplyScalar(2.2) }),
+      -24, 10, 48, 0, Math.PI
+    );
+    // Overhead Key Softbox (HDR luminance 3.0)
+    addBoxPanel(
+      new THREE.PlaneGeometry(70, 50),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(0xffffff).multiplyScalar(3.0) }),
+      0, 38, 6, Math.PI / 2, 0
+    );
+    // Right & Left Side Bevel Softboxes
+    addBoxPanel(
+      new THREE.PlaneGeometry(58, 36),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(0xfff7eb).multiplyScalar(2.5) }),
+      55, 12, 5, 0, -Math.PI / 2
+    );
+    addBoxPanel(
+      new THREE.PlaneGeometry(58, 36),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(0xe6f0ff).multiplyScalar(2.2) }),
+      -55, 12, 5, 0, Math.PI / 2
+    );
+    // Warm Timber Floor Bounce
+    addBoxPanel(
+      new THREE.PlaneGeometry(100, 100),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(0x9e6834).multiplyScalar(1.1) }),
+      0, -38, 0, -Math.PI / 2, 0
+    );
+
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const target = pmrem.fromScene(envScene, 0.03);
+    pmrem.dispose();
+    for (const d of disposables) d.dispose();
+    return target;
+  }
+
   _setupLights() {
-    const hemi = new THREE.HemisphereLight(0xfff5e4, 0x7d654a, 0.56);
+    const hemi = new THREE.HemisphereLight(0xfff5e4, 0x705840, 0.54);
     this.scene.add(hemi);
 
     // Tight key light casting sharp soft contact shadows on cutting board
-    const key = new THREE.DirectionalLight(0xfff0d4, 1.65);
-    key.position.set(62, 134, 92);
+    const key = new THREE.DirectionalLight(0xfff0d4, 1.75);
+    key.position.set(58, 128, 86);
     key.castShadow = true;
-    key.shadow.mapSize.set(1024, 1024);
+    key.shadow.mapSize.set(2048, 2048);
     key.shadow.camera.near = 25;
     key.shadow.camera.far = 320;
-    const d = 68;
+    const d = 75;
     key.shadow.camera.left = -d;
     key.shadow.camera.right = d;
     key.shadow.camera.top = d;
     key.shadow.camera.bottom = -d;
-    key.shadow.bias = -0.0005;
+    key.shadow.bias = -0.0004;
     this.scene.add(key);
+
+    // Gentle front choil fill light illuminating brushed steel in main view & 4x loupe
+    const frontFill = new THREE.DirectionalLight(0xfffcf5, 0.72);
+    frontFill.position.set(18, 28, 145);
+    this.scene.add(frontFill);
 
     // Warm subsurface backlight illuminating translucent potato slices
     const backWarm = new THREE.DirectionalLight(0xffe6af, 1.05);
@@ -98,12 +162,12 @@ export class StudioScene {
     this.scene.add(backWarm);
 
     // Overhead rim light catching blade spine chamfer & mirror micro-bevel
-    const topRim = new THREE.DirectionalLight(0xffffff, 0.72);
-    topRim.position.set(-15, 145, -35);
+    const topRim = new THREE.DirectionalLight(0xffffff, 0.78);
+    topRim.position.set(-14, 145, -28);
     this.scene.add(topRim);
 
     // Cool side fill separating blade faces cleanly
-    const coolFill = new THREE.DirectionalLight(0xe2ecf8, 0.45);
+    const coolFill = new THREE.DirectionalLight(0xdce8f8, 0.46);
     coolFill.position.set(-95, 46, 70);
     this.scene.add(coolFill);
   }
@@ -111,47 +175,64 @@ export class StudioScene {
   _setupBoardAndBackdrop() {
     const boardMaps = createHinokiBoardMaps();
     boardMaps.map.repeat.set(1.3, 1.1);
-    boardMaps.bumpMap.repeat.set(1.3, 1.1);
+    boardMaps.normalMap.repeat.set(1.3, 1.1);
 
-    const boardMat = new THREE.MeshStandardMaterial({
+    const boardMat = new THREE.MeshPhysicalMaterial({
       map: boardMaps.map,
-      bumpMap: boardMaps.bumpMap,
-      bumpScale: 0.25,
-      roughness: 0.68,
-      metalness: 0.0
+      normalMap: boardMaps.normalMap,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughness: 0.50,
+      metalness: 0.0,
+      clearcoat: 0.16,
+      clearcoatRoughness: 0.35,
+      envMapIntensity: 0.65
     });
 
-    // Foreground 24mm chamfered thick Hinoki cutting board: top strictly at y = 0, front edge at z = +38mm
-    const boardGeom = new RoundedBoxGeometry(360, 24, 126, 4, 2.2);
+    // Foreground 22mm chamfered thick seasoned cutting board: top strictly at y = 0, front bevel at z = +33mm
+    const boardGeom = new RoundedBoxGeometry(360, 22, 110, 5, 2.4);
     const board = new THREE.Mesh(boardGeom, boardMat);
-    board.position.set(16, -12, -25);
+    board.position.set(16, -11, -22);
+    board.castShadow = true;
     board.receiveShadow = true;
     this.scene.add(board);
 
-    // Soft contact AO + wet juice reflection patch beneath potato & cutting zone
+    // Soft dark elliptical ambient-occlusion contact shadow directly grounding the potato
+    const contactTex = createContactShadowTexture();
+    const contactMat = new THREE.MeshBasicMaterial({
+      map: contactTex,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false
+    });
+    this.contactShadow = new THREE.Mesh(new THREE.PlaneGeometry(66, 62), contactMat);
+    this.contactShadow.rotation.x = -Math.PI / 2;
+    this.contactShadow.position.set(20, 0.03, -7);
+    this.scene.add(this.contactShadow);
+
+    // Glossy wet juice reflection patch beneath active cut zone
     const wetTex = createWetBoardPatchTexture();
     const wetMat = new THREE.MeshPhysicalMaterial({
       map: wetTex,
       transparent: true,
-      opacity: 0.65,
-      roughness: 0.14,
-      clearcoat: 0.75,
+      opacity: 0.58,
+      roughness: 0.10,
+      clearcoat: 0.85,
       depthWrite: false
     });
-    this.wetPatch = new THREE.Mesh(new THREE.PlaneGeometry(54, 48), wetMat);
+    this.wetPatch = new THREE.Mesh(new THREE.PlaneGeometry(42, 40), wetMat);
     this.wetPatch.rotation.x = -Math.PI / 2;
-    this.wetPatch.position.set(16, 0.04, 0);
+    this.wetPatch.position.set(10, 0.05, 4);
     this.scene.add(this.wetPatch);
 
-    // Darker warm walnut studio workbench counter below cutting board (y = -24)
+    // Darker warm walnut studio workbench counter below cutting board (y = -22.1)
     const counterMat = new THREE.MeshStandardMaterial({
-      color: 0x8f7d69,
+      color: 0x584636,
       roughness: 0.88,
       metalness: 0.0
     });
     const counter = new THREE.Mesh(new THREE.PlaneGeometry(1600, 1000), counterMat);
     counter.rotation.x = -Math.PI / 2;
-    counter.position.set(16, -24.1, -90);
+    counter.position.set(16, -22.1, -90);
     counter.receiveShadow = true;
     this.scene.add(counter);
 
@@ -174,14 +255,14 @@ export class StudioScene {
     const aspect = this.width / this.height;
     this.mainCamera.aspect = aspect;
 
-    // Frame foreground chamfered board face (y = 0..-24), D-potato (46mm), and blade choil cleanly
+    // Frame foreground chamfered board edge, plump D-potato, blade choil, and Wa-handle cleanly below top HUD
     const halfTan = Math.tan((this.mainCamera.fov * 0.5 * Math.PI) / 180);
-    const desiredHeightMm = 132;
-    const desiredWidthMm = 114;
+    const desiredHeightMm = 148;
+    const desiredWidthMm = 116;
     const distH = (desiredHeightMm * 0.5) / halfTan;
     const distW = (desiredWidthMm * 0.5) / (halfTan * aspect);
 
-    this.camDist = Math.max(distH, distW, 352);
+    this.camDist = Math.max(distH, distW, 332);
     this.mainCamera.updateProjectionMatrix();
 
     const rect = this.loupeContainer.getBoundingClientRect();
@@ -201,7 +282,7 @@ export class StudioScene {
   }
 
   updateCameras(wallX, tipYMm) {
-    const centerX = wallX + (POTATO_W_MM - wallX) * 0.22;
+    const centerX = wallX + (POTATO_W_MM - wallX) * 0.20;
     const diff = centerX - this.camTarget.x;
     let cameraMoving = false;
     if (Math.abs(diff) > 0.02) {
@@ -211,9 +292,13 @@ export class StudioScene {
       this.camTarget.x = centerX;
     }
 
-    this.wetPatch.position.x = wallX + 14;
-    this.mainCamera.position.set(this.camTarget.x, 42, this.camDist);
-    this.mainCamera.lookAt(this.camTarget.x, 33, 0);
+    this.contactShadow.position.x = wallX + (POTATO_W_MM - wallX) * 0.36;
+    this.contactShadow.scale.x = Math.max(0.35, (POTATO_W_MM - wallX) / POTATO_W_MM);
+    this.wetPatch.position.x = wallX + 10;
+
+    // Low tabletop choil-shot perspective with slight right offset showing 3D russet flank & handle
+    this.mainCamera.position.set(this.camTarget.x + 9.5, 25.0, this.camDist);
+    this.mainCamera.lookAt(this.camTarget.x + 1.5, 32.5, 0);
 
     const focusY = Math.max(3.6, Math.min(POTATO_H_MM + 5.8, tipYMm + 0.8));
     const focusX = wallX + 1.05;

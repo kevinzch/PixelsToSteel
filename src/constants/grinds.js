@@ -2,8 +2,8 @@ export const POTATO_H_MM = 46;
 export const POTATO_W_MM = 56;
 export const POTATO_DEPTH_MM = 44;
 export const BLADE_H_MM = 38;
-export const SPINE_W_MM = 2.8;
-export const BLADE_LEN_MM = 150;
+export const SPINE_W_MM = 3.7;
+export const BLADE_LEN_MM = 56;
 
 export const GRIND_ORDER = [
   'flat',
@@ -168,38 +168,38 @@ export function getProfileWidthsAtHeight(yFromTipMm, grindId = 'flat') {
     let w;
     if (t <= 0.62) {
       const u = t / 0.62;
-      w = (0.14 * u + 0.18 * Math.pow(u, 2.6)) * 1.40;
+      w = (0.12 * u + 0.18 * Math.pow(u, 2.8)) * 1.95;
     } else {
       const v = (t - 0.62) / 0.38;
-      w = (0.32 + 0.68 * Math.pow(v, 1.35)) * 1.40;
+      w = (0.30 + 0.70 * Math.pow(v, 1.35)) * 1.95;
     }
     return { leftW: w, rightW: w };
   }
 
   if (grindId === 'convex') {
-    const w = Math.pow(t, 0.64) * 1.55;
+    const w = Math.pow(t, 0.62) * 2.10;
     return { leftW: w, rightW: w };
   }
 
   if (grindId === 'widebevel') {
-    const shinogiT = 0.38;
+    const shinogiT = 0.40;
     const w =
       t <= shinogiT
-        ? (t / shinogiT) * 1.35
-        : 1.35 + ((t - shinogiT) / (1 - shinogiT)) * 0.15;
+        ? (t / shinogiT) * 1.85
+        : 1.85 + ((t - shinogiT) / (1 - shinogiT)) * 0.16;
     return { leftW: w, rightW: w };
   }
 
   if (grindId === 'sgrind') {
     let w;
     if (t <= 0.20) {
-      w = Math.pow(t / 0.20, 0.75) * 0.72;
+      w = Math.pow(t / 0.20, 0.72) * 0.98;
     } else if (t <= 0.82) {
       const u = (t - 0.20) / 0.62;
-      w = 0.72 + 0.68 * u - 0.54 * Math.sin(u * Math.PI);
+      w = 0.98 + 0.92 * u - 0.82 * Math.sin(u * Math.PI);
     } else {
       const u = (t - 0.82) / 0.18;
-      w = 1.40 + u * 0.10;
+      w = 1.90 + u * 0.12;
     }
     return { leftW: w, rightW: w };
   }
@@ -208,22 +208,22 @@ export function getProfileWidthsAtHeight(yFromTipMm, grindId = 'flat') {
     const shinogiT = 0.48;
     const rightW =
       t <= shinogiT
-        ? (t / shinogiT) * 2.85
-        : 2.85 + ((t - shinogiT) / (1 - shinogiT)) * 0.35;
+        ? (t / shinogiT) * 3.25
+        : 3.25 + ((t - shinogiT) / (1 - shinogiT)) * 0.35;
 
     let leftW;
     if (t <= 0.10) {
-      leftW = t * 0.4;
+      leftW = t * 0.45;
     } else if (t < 0.88) {
-      leftW = 0.04 - 0.36 * Math.sin(((t - 0.10) / 0.78) * Math.PI);
+      leftW = 0.045 - 0.52 * Math.sin(((t - 0.10) / 0.78) * Math.PI);
     } else {
-      leftW = 0.04 + ((t - 0.88) / 0.12) * 0.02;
+      leftW = 0.045 + ((t - 0.88) / 0.12) * 0.04;
     }
     return { leftW, rightW };
   }
 
-  // Default: Full Flat Grind (symmetric linear V-wedge, spine 2.60mm)
-  const w = t * 1.30;
+  // Default: Full Flat Grind (symmetric linear V-wedge, spine 3.70mm)
+  const w = t * 1.85;
   return { leftW: w, rightW: w };
 }
 

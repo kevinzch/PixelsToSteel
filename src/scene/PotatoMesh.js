@@ -1,24 +1,11 @@
 import * as THREE from 'three';
-import { POTATO_H_MM, POTATO_W_MM, POTATO_DEPTH_MM } from '../constants/grinds.js';
+import { POTATO_H_MM, POTATO_W_MM } from '../constants/grinds.js';
 
-const NY = 48;
-const NZ = 28;
-const NU_TOP_BOT = 16;
-
-function sampleDomeProfile(t) {
-  // Plump rounded ovoid profile: stable resting base -> broad curved right belly -> rounded upper shoulder
-  const base = 0.36;
-  const topShoulder = 0.42;
-  const baseLerp = base + (topShoulder - base) * t;
-  const arch = Math.pow(Math.sin(Math.pow(t, 0.88) * Math.PI), 0.72);
-  return Math.min(1.0, baseLerp + 0.64 * arch);
-}
-
-function getOuterRightX(yMm, wallX) {
-  const t = Math.max(0, Math.min(1, yMm / POTATO_H_MM));
-  const span = Math.max(10, POTATO_W_MM - wallX);
-  return wallX + span * sampleDomeProfile(t);
-}
+const NY = 56;
+const NZ = 32;
+const NU_TOP_BOT = 18;
+const SKIN_SEGMENTS = (NU_TOP_BOT - 1) + (NY + 1); // top crown bridge + outer right arch down to base
+const BODY_DEPTH_MM = 52;
 
 function samplePathXAt(path, yMm) {
   if (!path || path.length === 0) return 0;
@@ -39,17 +26,40 @@ function samplePathXAt(path, yMm) {
   return botPt.x;
 }
 
-function sampleOrganicDisplacement(yMm, uz) {
-  if (uz < 0.06) return 0; // Keep front D cut plane flat and razor crisp
+/**
+ * Continuous C1/C2 outer ovoid arch contour (no polygonal kinks or vertical clipping):
+ * s = 0 -> bottom resting corner tangent to y = 0; s = 1 -> rounded upper crown shoulder.
+ */
+function sampleOuterArchPoint(s, wallX, topLeftX, span) {
+  const theta = s * 0.93 * Math.PI;
+  const sinHalf = Math.sin(theta * 0.5);
+  const cosHalf = Math.cos(theta * 0.5);
+  const xBase = wallX + span * 0.30;
+  const xArch =
+    xBase * (cosHalf * cosHalf) +
+    topLeftX * (sinHalf * sinHalf) +
+    span * (0.78 + 0.05 * Math.cos(theta)) * Math.sin(theta);
+  const yArch =
+    POTATO_H_MM * (sinHalf * sinHalf) +
+    2.4 * Math.pow(Math.sin(theta), 2) * (sinHalf * sinHalf);
+  return { x: xArch, y: yArch };
+}
+
+function sampleOrganicDisplacement(sNorm, uz) {
+  if (uz < 0.07) return 0; // Keep front D cut rim clean and crisp
   const envelope = Math.sin(Math.min(1, uz) * Math.PI);
   const wave =
-    Math.sin(yMm * 0.19 + uz * 4.6) * 0.65 +
-    Math.cos(yMm * 0.34 - uz * 3.1) * 0.42;
+    Math.sin(sNorm * 8.2 + uz * 4.4) * 0.58 +
+    Math.cos(sNorm * 13.5 - uz * 3.2) * 0.36;
 
-  // Two subtle potato eye dimples on the right skin dome
-  const d1 = Math.hypot((yMm - 31) / 4.2, (uz - 0.38) / 0.14);
-  const d2 = Math.hypot((yMm - 17) / 4.0, (uz - 0.56) / 0.14);
-  const dimple = (d1 < 1 ? -1.1 * (1 - d1 * d1) : 0) + (d2 < 1 ? -1.0 * (1 - d2 * d2) : 0);
+  // Three gentle oval potato eye dimples on the visible right russet skin dome
+  const d1 = Math.hypot((sNorm - 0.44) / 0.11, (uz - 0.34) / 0.13);
+  const d2 = Math.hypot((sNorm - 0.64) / 0.10, (uz - 0.54) / 0.13);
+  const d3 = Math.hypot((sNorm - 0.53) / 0.09, (uz - 0.72) / 0.12);
+  const dimple =
+    (d1 < 1 ? -1.05 * (1 - d1 * d1) : 0) +
+    (d2 < 1 ? -0.95 * (1 - d2 * d2) : 0) +
+    (d3 < 1 ? -0.85 * (1 - d3 * d3) : 0);
 
   return envelope * wave + dimple;
 }
@@ -57,26 +67,32 @@ function sampleOrganicDisplacement(yMm, uz) {
 export class PotatoMesh {
   constructor(fleshMaps, skinMaps) {
     this.group = new THREE.Group();
-    this.halfZ = POTATO_DEPTH_MM * 0.5;
-    this.skinThickMm = 0.58;
+    this.halfZ = 18;
+    this.rearZ = this.halfZ - BODY_DEPTH_MM;
+    this.skinThickMm = 0.95;
 
     this.fleshMat = new THREE.MeshPhysicalMaterial({
       map: fleshMaps.map,
       normalMap: fleshMaps.normalMap,
-      normalScale: new THREE.Vector2(0.32, 0.32),
-      roughness: 0.30,
+      normalScale: new THREE.Vector2(0.42, 0.42),
+      roughness: 0.24,
       metalness: 0.0,
-      clearcoat: 0.46,
-      clearcoatRoughness: 0.16,
+      clearcoat: 0.58,
+      clearcoatRoughness: 0.12,
+      sheen: 0.25,
+      sheenColor: new THREE.Color(0xfff3c4),
+      envMapIntensity: 0.85,
       color: 0xffffff
     });
 
     this.skinMat = new THREE.MeshStandardMaterial({
       map: skinMaps.map,
-      bumpMap: skinMaps.bumpMap,
-      bumpScale: 0.45,
-      roughness: 0.84,
+      normalMap: skinMaps.normalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: skinMaps.roughnessMap,
+      roughness: 0.78,
       metalness: 0.0,
+      envMapIntensity: 0.65,
       color: 0xffffff
     });
 
@@ -130,11 +146,9 @@ export class PotatoMesh {
   }
 
   _buildSkinRim() {
-    // True 3D 0.58mm russet skin crust wrapping outer top, right curve, and bottom of front D face
-    // Trace perimeter from (top-left) -> (top-right) -> down right curve -> (bottom-left)
-    const rimPointsCount = (NU_TOP_BOT - 1) + (NY + 1) + (NU_TOP_BOT - 1);
-    const cols = 2; // inner edge (flesh boundary) & outer skin edge
-    const rows = rimPointsCount;
+    // True 3D 0.95mm russet skin crust rim with front-facing (+Z) winding
+    const rows = (NU_TOP_BOT - 1) + (NY + 1) + (NU_TOP_BOT - 1);
+    const cols = 2;
     const pos = new Float32Array(rows * cols * 3);
     const uv = new Float32Array(rows * cols * 2);
     const idx = [];
@@ -143,18 +157,19 @@ export class PotatoMesh {
       const v = ir / Math.max(1, rows - 1);
       for (let ic = 0; ic < cols; ic++) {
         const k = ir * cols + ic;
-        pos[k * 3 + 2] = this.halfZ + (ic === 1 ? 0.04 : 0.02);
-        uv[k * 2] = ic;
-        uv[k * 2 + 1] = v * 2;
+        pos[k * 3 + 2] = this.halfZ + (ic === 1 ? 0.12 : 0.03);
+        uv[k * 2] = ic * 0.45;
+        uv[k * 2 + 1] = v * 2.5;
       }
     }
 
+    // Winding faces +Z outward toward camera
     for (let ir = 0; ir < rows - 1; ir++) {
       const a = ir * 2;
       const b = a + 1;
       const c = a + 2;
       const d = a + 3;
-      idx.push(a, b, d, a, d, c);
+      idx.push(a, c, d, a, d, b);
     }
 
     const geom = new THREE.BufferGeometry();
@@ -182,8 +197,7 @@ export class PotatoMesh {
       for (let iz = 0; iz < cols; iz++) {
         const u = iz / NZ;
         const k = iy * cols + iz;
-        const z = this.halfZ - u * POTATO_DEPTH_MM;
-        pos[k * 3 + 2] = z;
+        pos[k * 3 + 2] = this.halfZ - u * BODY_DEPTH_MM;
         uv[k * 2] = u;
         uv[k * 2 + 1] = v;
       }
@@ -212,27 +226,27 @@ export class PotatoMesh {
   }
 
   _buildOuterDome() {
+    // Watertight organic russet shell spanning top-left shoulder -> crown -> right belly -> base
     const cols = NZ + 1;
-    const rows = NY + 1;
+    const rows = SKIN_SEGMENTS;
     const pos = new Float32Array(cols * rows * 3);
     const uv = new Float32Array(cols * rows * 2);
     const idx = [];
 
-    for (let iy = 0; iy < rows; iy++) {
-      const v = iy / NY;
+    for (let ir = 0; ir < rows; ir++) {
+      const v = ir / Math.max(1, rows - 1);
       for (let iz = 0; iz < cols; iz++) {
         const u = iz / NZ;
-        const k = iy * cols + iz;
-        const z = this.halfZ - u * POTATO_DEPTH_MM;
-        pos[k * 3 + 2] = z;
-        uv[k * 2] = u;
-        uv[k * 2 + 1] = v;
+        const k = ir * cols + iz;
+        pos[k * 3 + 2] = this.halfZ - u * BODY_DEPTH_MM;
+        uv[k * 2] = u * 1.35;
+        uv[k * 2 + 1] = v * 1.45;
       }
     }
 
-    for (let iy = 0; iy < NY; iy++) {
-      for (let iz = 0; iz < NZ; iz++) {
-        const a = iy * cols + iz;
+    for (let ir = 0; ir < rows - 1; ir++) {
+      for (let iz = 0; iz < cols - 1; iz++) {
+        const a = ir * cols + iz;
         const b = a + 1;
         const c = a + cols;
         const d = c + 1;
@@ -251,14 +265,16 @@ export class PotatoMesh {
     mesh.receiveShadow = true;
     this.group.add(mesh);
 
+    // Rounded rear end-cap closing z = rearZ
     const backCols = NU_TOP_BOT + 1;
-    const bPos = new Float32Array(backCols * rows * 3);
-    const bUv = new Float32Array(backCols * rows * 2);
+    const bRows = NY + 1;
+    const bPos = new Float32Array(backCols * bRows * 3);
+    const bUv = new Float32Array(backCols * bRows * 2);
     const bIdx = [];
-    for (let iy = 0; iy < rows; iy++) {
+    for (let iy = 0; iy < bRows; iy++) {
       for (let ix = 0; ix < backCols; ix++) {
         const k = iy * backCols + ix;
-        bPos[k * 3 + 2] = -this.halfZ;
+        bPos[k * 3 + 2] = this.rearZ;
         bUv[k * 2] = ix / NU_TOP_BOT;
         bUv[k * 2 + 1] = iy / NY;
       }
@@ -288,11 +304,11 @@ export class PotatoMesh {
     const dropGeom = new THREE.IcosahedronGeometry(0.28, 1);
     const dropMat = new THREE.MeshPhysicalMaterial({
       color: 0xfff8dc,
-      roughness: 0.06,
+      roughness: 0.05,
       metalness: 0.02,
-      clearcoat: 0.9,
+      clearcoat: 0.92,
       transparent: true,
-      opacity: 0.86
+      opacity: 0.88
     });
     this.dropletInst = new THREE.InstancedMesh(dropGeom, dropMat, this.dropletCount);
     this.dropletInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -322,13 +338,13 @@ export class PotatoMesh {
       const d = this.droplets[i];
       d.active = true;
       if (i < 5) {
-        d.x = wallX + 2 + i * 4.5;
+        d.x = wallX + 2.2 + i * 4.2;
         d.y = 0.16;
-        d.z = 16 - i * 6.5;
+        d.z = 14 - i * 5.8;
       } else {
-        d.x = wallX + 0.12;
-        d.y = 5 + (i - 5) * 7.5;
-        d.z = 14 - (i - 5) * 6;
+        d.x = wallX + 0.14;
+        d.y = 5 + (i - 5) * 7.4;
+        d.z = 12 - (i - 5) * 5.2;
       }
       d.scale = 0.55 + (i % 3) * 0.22;
     }
@@ -343,7 +359,7 @@ export class PotatoMesh {
         d.active = true;
         d.x = tipXMm - 0.3 + (Math.random() - 0.5) * 1.4;
         d.y = Math.max(1.0, tipYMm + (Math.random() - 0.3) * 2.5);
-        d.z = (Math.random() - 0.5) * 26;
+        d.z = (Math.random() - 0.5) * 22;
         d.vx = -6 - Math.random() * 14;
         d.vy = 6 + Math.random() * 16;
         d.vz = (Math.random() - 0.5) * 10;
@@ -401,6 +417,7 @@ export class PotatoMesh {
   updateCutProfile(wallX, activePath, notchPath) {
     const path = activePath && activePath.length > 1 ? activePath : notchPath;
     const minCutY = path && path.length > 1 ? path[path.length - 1].y : POTATO_H_MM + 1;
+    const span = Math.max(12, POTATO_W_MM - wallX);
 
     const frontPos = this.frontGeom.attributes.position;
     const leftPos = this.leftGeom.attributes.position;
@@ -410,88 +427,154 @@ export class PotatoMesh {
     const fCols = NU_TOP_BOT + 1;
     const lCols = NZ + 1;
 
-    const topLeftX = (() => {
-      const rTop = getOuterRightX(POTATO_H_MM, wallX);
-      const ko = path && POTATO_H_MM >= minCutY - 0.05 ? Math.max(0, samplePathXAt(path, POTATO_H_MM)) : 0;
-      return Math.min(rTop - 1.5, wallX + ko);
-    })();
-    const botLeftX = (() => {
-      const rBot = getOuterRightX(0, wallX);
-      const ko = path && 0 >= minCutY - 0.05 ? Math.max(0, samplePathXAt(path, 0)) : 0;
-      return Math.min(rBot - 1.5, wallX + ko);
-    })();
+    const getLeftCutXAtY = (y) => {
+      const ko = path && y >= minCutY - 0.05 ? Math.max(0, samplePathXAt(path, y)) : 0;
+      return wallX + ko;
+    };
+
+    const topArchAnchor = sampleOuterArchPoint(1, wallX, wallX, span);
+    const topLeftX = Math.min(topArchAnchor.x - 1.2, getLeftCutXAtY(POTATO_H_MM));
+    const botArchAnchor = sampleOuterArchPoint(0, wallX, wallX, span);
+    const botLeftX = Math.min(botArchAnchor.x - 1.2, getLeftCutXAtY(0));
+
+    // Rear Z taper parameters (shared identically across left, dome, and back caps so edges weld cleanly)
+    const rearRoundAt = (uz) =>
+      uz > 0.45 ? Math.sqrt(Math.max(0.08, 1 - Math.pow((uz - 0.45) / 0.55, 2))) : 1.0;
+    const yScaleAt = (uz) => {
+      const rr = rearRoundAt(uz);
+      return uz > 0.45 ? 0.86 + 0.14 * rr : 1.0;
+    };
+
+    // 1. Update Front D Face, Left Cut Wall, and Rear Closing Cap
+    const rearRr = rearRoundAt(1);
+    const rearYs = yScaleAt(1);
 
     for (let iy = 0; iy <= NY; iy++) {
-      const y = (iy / NY) * POTATO_H_MM;
-      const rightX = getOuterRightX(y, wallX);
-
-      let kerfOffset = 0;
-      if (path && y >= minCutY - 0.05) {
-        kerfOffset = Math.max(0, samplePathXAt(path, y));
-      }
-      const xLeft = Math.min(rightX - 1.5, wallX + kerfOffset);
+      const s = iy / NY;
+      const yLeft = s * POTATO_H_MM;
+      const arch = sampleOuterArchPoint(s, wallX, topLeftX, span);
+      const xLeft = Math.min(arch.x - 1.2, getLeftCutXAtY(yLeft));
 
       for (let ix = 0; ix < fCols; ix++) {
         const u = ix / NU_TOP_BOT;
+        const fx = xLeft + (arch.x - xLeft) * u;
+        const fy =
+          yLeft +
+          (arch.y - yLeft) * u +
+          Math.pow(s, 4) * Math.sin(u * Math.PI) * 0.45;
         const k = iy * fCols + ix;
-        frontPos.setXYZ(k, xLeft + (rightX - xLeft) * u, y, this.halfZ);
+        frontPos.setXYZ(k, fx, fy, this.halfZ);
       }
 
       for (let iz = 0; iz < lCols; iz++) {
         const uz = iz / NZ;
-        const z = this.halfZ - uz * POTATO_DEPTH_MM;
-        const midSwell = Math.sin(uz * Math.PI) * 5.2 * (1 - Math.abs(y / POTATO_H_MM - 0.5) * 0.8);
-        const rearCurve = uz > 0.60 ? Math.pow((uz - 0.60) / 0.40, 2) * 0.24 : 0;
-        const organic = sampleOrganicDisplacement(y, uz);
-        const domeX = xLeft + (rightX - xLeft) * (1 - rearCurve) + midSwell + organic;
-        const domeY = y * (1 - rearCurve * 0.08) + Math.sin(uz * Math.PI) * (y > POTATO_H_MM * 0.78 ? 1.8 : 0);
+        const z = this.halfZ - uz * BODY_DEPTH_MM;
         const kl = iy * lCols + iz;
-        leftPos.setXYZ(kl, xLeft, y, z);
-        domePos.setXYZ(kl, domeX, domeY, z);
+        leftPos.setXYZ(kl, xLeft, yLeft * yScaleAt(uz), z);
       }
 
-      const rearRightX = xLeft + (rightX - xLeft) * 0.76;
-      const rearY = y * (1 - 0.24 * 0.08);
+      // Match back cap perimeter cleanly to outer dome rear edge (uz = 1)
+      const relX = Math.max(0, arch.x - xLeft);
+      const backRightX = xLeft + relX * rearRr;
+      const backRightY = arch.y * rearYs;
+      const backLeftY = yLeft * rearYs;
       for (let ix = 0; ix < fCols; ix++) {
         const u = ix / NU_TOP_BOT;
+        const bx = xLeft + (backRightX - xLeft) * u;
+        const by =
+          backLeftY +
+          (backRightY - backLeftY) * u +
+          Math.pow(s, 4) * Math.sin(u * Math.PI) * 0.4 * rearRr;
         const kb = iy * fCols + ix;
-        backPos.setXYZ(kb, xLeft + (rearRightX - xLeft) * u, rearY, -this.halfZ);
+        backPos.setXYZ(kb, bx, by, this.rearZ);
       }
     }
 
-    // Update 3D 0.58mm russet skin crust rim tracing top -> right dome -> bottom
-    const rimPos = this.skinRimGeom.attributes.position;
-    let rIdx = 0;
-    const topRightX = getOuterRightX(POTATO_H_MM, wallX);
-    const botRightX = getOuterRightX(0, wallX);
-
-    // Top shoulder (left -> right)
-    for (let ix = 1; ix < NU_TOP_BOT; ix++) {
+    // 2. Build Perimeter Loop: top-left -> top crown -> down right arch -> resting base -> bottom-left
+    const outerSkinPts = [];
+    for (let ix = 0; ix < NU_TOP_BOT; ix++) {
       const u = ix / NU_TOP_BOT;
-      const x = topLeftX + (topRightX - topLeftX) * u;
-      rimPos.setXYZ(rIdx * 2, x, POTATO_H_MM - this.skinThickMm, this.halfZ + 0.03);
-      rimPos.setXYZ(rIdx * 2 + 1, x, POTATO_H_MM, this.halfZ + 0.05);
-      rIdx++;
+      const archTop = sampleOuterArchPoint(1, wallX, topLeftX, span);
+      outerSkinPts.push({
+        x: topLeftX + (archTop.x - topLeftX) * u,
+        y: POTATO_H_MM + (archTop.y - POTATO_H_MM) * u + Math.sin(u * Math.PI) * 0.45,
+        anchorX: topLeftX,
+        sNorm: (ix / NU_TOP_BOT) * 0.18
+      });
     }
-    // Right curved dome (top -> bottom)
     for (let iy = NY; iy >= 0; iy--) {
-      const y = (iy / NY) * POTATO_H_MM;
-      const rx = getOuterRightX(y, wallX);
-      const t = iy / NY;
-      const nx = 0.85;
-      const ny = (t - 0.5) * 0.75;
-      const inv = 1 / Math.hypot(nx, ny);
-      rimPos.setXYZ(rIdx * 2, rx - nx * inv * this.skinThickMm, y - ny * inv * this.skinThickMm, this.halfZ + 0.03);
-      rimPos.setXYZ(rIdx * 2 + 1, rx, y, this.halfZ + 0.05);
-      rIdx++;
+      const s = iy / NY;
+      const arch = sampleOuterArchPoint(s, wallX, topLeftX, span);
+      const xLeft = Math.min(arch.x - 1.2, getLeftCutXAtY(s * POTATO_H_MM));
+      outerSkinPts.push({
+        x: arch.x,
+        y: arch.y,
+        anchorX: xLeft,
+        sNorm: 0.18 + (1 - s) * 0.82
+      });
     }
-    // Bottom contact base (right -> left)
+
+    // Populate watertight 3D outer russet dome surface along outerSkinPts
+    for (let ir = 0; ir < outerSkinPts.length; ir++) {
+      const pt = outerSkinPts[ir];
+      const relX = Math.max(0, pt.x - pt.anchorX);
+      const relH = Math.max(0, Math.min(1.06, pt.y / POTATO_H_MM));
+      const xRamp = Math.min(1, relX / (span * 0.28));
+      const hBell = Math.sin(Math.min(1, relH) * Math.PI * 0.88);
+
+      for (let iz = 0; iz < lCols; iz++) {
+        const uz = iz / NZ;
+        const z = this.halfZ - uz * BODY_DEPTH_MM;
+        const swell = Math.sin(uz * Math.PI * 0.88);
+        const rr = rearRoundAt(uz);
+        const ys = yScaleAt(uz);
+
+        const organic = sampleOrganicDisplacement(pt.sNorm, uz) * xRamp;
+        const dxOut =
+          relX * rr +
+          swell * 7.2 * xRamp * Math.pow(hBell, 0.55);
+        const dySwell =
+          swell * 2.1 * xRamp * Math.sin(Math.min(1, relH) * Math.PI);
+
+        const sx = pt.anchorX + dxOut + organic * 0.85;
+        const sy = pt.y <= 0.001 ? 0 : Math.max(0, pt.y * ys + dySwell + organic * 0.3);
+
+        const k = ir * lCols + iz;
+        domePos.setXYZ(k, sx, sy, z);
+      }
+    }
+
+    // 3. Build Ordered Front Perimeter Loop for 0.95mm 3D Russet Skin Crust Rim
+    const perim = [];
+    for (let ix = 1; ix < outerSkinPts.length; ix++) {
+      perim.push({ x: outerSkinPts[ix].x, y: outerSkinPts[ix].y });
+    }
     for (let ix = NU_TOP_BOT - 1; ix >= 1; ix--) {
       const u = ix / NU_TOP_BOT;
-      const x = botLeftX + (botRightX - botLeftX) * u;
-      rimPos.setXYZ(rIdx * 2, x, this.skinThickMm, this.halfZ + 0.03);
-      rimPos.setXYZ(rIdx * 2 + 1, x, 0, this.halfZ + 0.05);
-      rIdx++;
+      perim.push({
+        x: botLeftX + (botArchAnchor.x - botLeftX) * u,
+        y: 0
+      });
+    }
+
+    const rimPos = this.skinRimGeom.attributes.position;
+    const count = Math.min(this.skinRimRows, perim.length);
+    for (let ir = 0; ir < count; ir++) {
+      const cur = perim[ir];
+      const prev = perim[Math.max(0, ir - 1)];
+      const next = perim[Math.min(count - 1, ir + 1)];
+      const tx = next.x - prev.x;
+      const ty = next.y - prev.y;
+      const len = Math.hypot(tx, ty) || 1;
+      // Clockwise perimeter inward normal
+      const inX = ty / len;
+      const inY = -tx / len;
+
+      const innerX = Math.max(wallX, cur.x + inX * this.skinThickMm);
+      const innerY = Math.max(0.04, Math.min(POTATO_H_MM + 0.6, cur.y + inY * this.skinThickMm));
+
+      rimPos.setXYZ(ir * 2, innerX, innerY, this.halfZ + 0.03);
+      rimPos.setXYZ(ir * 2 + 1, cur.x, cur.y, this.halfZ + 0.12);
     }
 
     frontPos.needsUpdate = true;

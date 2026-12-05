@@ -10,7 +10,7 @@ const RIBBON_ROWS = 28;
 const NODE_COUNT = RIBBON_ROWS + 1;
 const SLICE_FRONT_Z = 17.8;
 const SLICE_BACK_Z = -32.2;
-const GRAVITY_MM_S2 = 1250;
+const GRAVITY_MM_S2 = 2200;
 
 function samplePathXAt(path, yMm) {
   if (!path || path.length === 0) return 0.5;
@@ -96,6 +96,7 @@ export class XpbdSliceChain {
     this.vx = new Float32Array(count);
     this.vy = new Float32Array(count);
     this.thick = new Float32Array(count);
+    this.hitFloor = new Uint8Array(count);
     this.cutLen = 0;
     this.initialized = false;
   }
@@ -119,9 +120,10 @@ export class XpbdSliceChain {
     this.initialized = false;
     this.vx.fill(0);
     this.vy.fill(0);
+    this.hitFloor.fill(0);
   }
 
-  applyTipOverImpulse(omegaRadS, slideLeftMmS = 14) {
+  applyTipOverImpulse(omegaRadS, slideLeftMmS = 5) {
     const N = this.count - 1;
     const baseY = this.y[0];
     for (let i = 0; i <= N; i++) {
@@ -194,71 +196,72 @@ export class XpbdSliceChain {
       rootX,
       rootY,
       wallX,
+      wallTopY = POTATO_H_MM,
       bladeTipX,
       bladeTipY,
-      bladeVelY,
       grindId,
       adhesionScale,
       floorBaseY
     } = opts;
 
-    const N = this.count - 1;
+    const count = this.count;
+    const N = count - 1;
     const segLen = Math.max(0.14, this.cutLen / N);
-    // Frame-rate-independent 120Hz substeps so 10fps software WebGL and 120fps desktop behave identically
+    // Frame-rate-independent 120Hz substeps so low-FPS WebGL and 120Hz desktop behave identically
     const clampedDt = Math.min(0.05, Math.max(0.001, dt));
     const subSteps = Math.max(2, Math.min(8, Math.ceil(clampedDt / (1 / 120))));
     const subDt = clampedDt / subSteps;
-    const iters = 8;
-    const damp = Math.exp(-3.6 * subDt);
-    const cfg = (GRIND_DEFS[grindId] || GRIND_DEFS.flat).physics;
+    const iters = 10;
 
-    // Coarse-to-fine bending spans (ending with step=1!) mathematically eliminate odd/even Nyquist sawtooth ripples
-    const bendSpans = [
-      { step: 6, weight: 0.24 },
-      { step: 3, weight: 0.30 },
-      { step: 2, weight: 0.34 },
-      { step: 1, weight: 0.44 }
-    ];
+    let thickSum = 0;
+    for (let i = 0; i < count; i++) thickSum += this.thick[i];
+    const avgThick = thickSum / count;
+
+    // Firm raw-potato bending rigidity scales strongly with slice thickness (EI ~ h^3)
+    const hNorm = Math.max(0, Math.min(1, (avgThick - 0.22) / 1.55));
+    const kShape = anchoredRoot
+      ? 0.06 + 0.74 * Math.pow(hNorm, 1.40)
+      : 0.10 + 0.80 * Math.pow(hNorm, 1.30);
+    const kLocalBend = 0.24 + 0.28 * hNorm;
+
+    // Rigid-mode-preserving overdamped internal dissipation kills 100% of jelly/rubber wobble
+    const rigLinDamp = Math.exp(-1.5 * subDt);
+    const rigAngDamp = Math.exp(-2.2 * subDt);
+    const intDefDamp = Math.exp(-90.0 * subDt);
+    const cutAngDamp = Math.exp(-34.0 * subDt);
+    const floorSlideDamp = Math.exp(-12.0 * subDt);
 
     for (let s = 0; s < subSteps; s++) {
-      // 1. Predict positions under gravity + natural outward tip-over torque when upright & free
-      const baseY = this.y[0];
+      this.hitFloor.fill(0);
+
+      const rodDx = this.x[N] - this.x[0];
+      const rodDy = this.y[N] - this.y[0];
+      const rodLen = Math.hypot(rodDx, rodDy) || 1;
+      const tiltLeft = -rodDx / rodLen;
+
+      // 1. Predict positions under gravity (natural rigid tip-over, zero artificial wind/whip)
       for (let i = 0; i <= N; i++) {
         this.px[i] = this.x[i];
         this.py[i] = this.y[i];
-        if (anchoredRoot && i <= 1) continue;
+        if (anchoredRoot && i === 0) continue;
 
-        // While attached at kerf root or suspended by flat-grind capillary suction, avoid axial floor compression
         let effGrav = GRAVITY_MM_S2;
         if (anchoredRoot) {
-          const turgorSupport = Math.min(0.92, 0.35 + 0.55 * (this.thick[i] / 1.1));
-          effGrav = GRAVITY_MM_S2 * (1 - turgorSupport);
+          // Raw potato cellular turgor holds the cut wafer firmly upright; only paper-thin slices drape slightly
+          const turgor = Math.min(0.995, 0.86 + 0.135 * hNorm);
+          effGrav = GRAVITY_MM_S2 * (1 - turgor);
         } else if (adhesionScale > 0.35) {
-          effGrav = GRAVITY_MM_S2 * 0.05;
+          effGrav = GRAVITY_MM_S2 * 0.025;
         }
         this.vy[i] -= effGrav * subDt;
-        this.vx[i] *= damp;
-        this.vy[i] *= damp;
 
-        // When released & still upright above board, generate smooth rotational topple left (never axial collapse)
-        if (!anchoredRoot && adhesionScale < 0.20) {
-          const heightAboveFloor = this.y[i] - (floorBaseY + this.thick[i] * 0.5 + 0.4);
-          if (heightAboveFloor > 1.2) {
-            const armFrac = Math.max(0, (this.y[i] - baseY) / Math.max(8, this.cutLen));
-            this.vx[i] -= (180 + 420 * armFrac) * subDt;
-          }
-        }
-
-        // During active cutting on non-stick grinds, gentle outward arch clearance above the blade belly
-        if (anchoredRoot && i > 2) {
-          const hAbove = this.y[i] - bladeTipY;
-          const localAdh = getLocalBladeAdhesion(hAbove, grindId);
-          if (localAdh < 0.25 && hAbove > 3.5) {
-            const u = i / N;
-            const targetArchX = bladeTipX - 1.5 - (7.5 + 8.5 * u * u) * cfg.curlScale;
-            if (this.x[i] > targetArchX) {
-              this.vx[i] -= (28 + 56 * u) * cfg.curlScale * subDt;
-            }
+        // Subtle instability bias only when nearly dead-vertical so a free slice never balances on edge
+        if (!anchoredRoot && adhesionScale < 0.20 && tiltLeft < 0.26) {
+          const hAboveFloor = this.y[i] - (floorBaseY + this.thick[i] * 0.5 + 0.5);
+          if (hAboveFloor > 1.0) {
+            const armFrac = i / N;
+            const bias = 1 - tiltLeft / 0.26;
+            this.vx[i] -= (40 + 135 * armFrac) * bias * subDt;
           }
         }
 
@@ -266,138 +269,230 @@ export class XpbdSliceChain {
         this.y[i] += this.vy[i] * subDt;
       }
 
-      // 2. XPBD Constraint Solver Loop
+      // 2. Constraint Solver Loop (Exact 2D Procrustes Rigid-Rod Shape Matching + Contacts)
       for (let it = 0; it < iters; it++) {
         if (anchoredRoot) {
-          // Clamped cantilever boundary at the kerf root (node 0 & node 1 emerge vertically from solid flesh)
           this.x[0] = rootX;
           this.y[0] = rootY;
-          const t1 = this.thick[1];
-          const rootClearX = Math.min(rootX, bladeTipX - t1 * 0.5 - 0.05);
-          this.x[1] = rootClearX;
-          this.y[1] = rootY + segLen;
-          if (N >= 3) {
-            const c2 = Math.min(rootX, bladeTipX - this.thick[2] * 0.5 - 0.08);
-            this.x[2] += (c2 - this.x[2]) * 0.25;
-            this.y[2] += (rootY + segLen * 2 - this.y[2]) * 0.25;
+        }
+
+        // A. Global 2D Procrustes Rigid-Rod Shape Matching (firm potato slab integrity, zero squish)
+        if (anchoredRoot) {
+          let A = 0;
+          let B = 0;
+          for (let i = 1; i <= N; i++) {
+            const r = i * segLen;
+            A += r * (this.x[i] - rootX);
+            B += r * (this.y[i] - rootY);
+          }
+          const invLen = 1 / (Math.hypot(A, B) || 1);
+          let ux = A * invLen;
+          let uy = B * invLen;
+          if (uy < 0.25) {
+            uy = 0.25;
+            const l2 = Math.hypot(ux, uy) || 1;
+            ux /= l2;
+            uy /= l2;
+          }
+          // Light upright turgor at kerf hinge so non-adhered firm slice rests cleanly against bevel without drifting
+          if (it === 0) {
+            const restore = 0.012 * (0.4 + 0.6 * hNorm);
+            ux *= 1 - restore;
+            const l3 = Math.hypot(ux, uy) || 1;
+            ux /= l3;
+            uy /= l3;
+          }
+          for (let i = 1; i <= N; i++) {
+            const r = i * segLen;
+            const gx = rootX + r * ux;
+            const gy = rootY + r * uy;
+            this.x[i] += (gx - this.x[i]) * kShape;
+            this.y[i] += (gy - this.y[i]) * kShape;
+          }
+        } else {
+          let cx = 0;
+          let cy = 0;
+          for (let i = 0; i <= N; i++) {
+            cx += this.x[i];
+            cy += this.y[i];
+          }
+          cx /= count;
+          cy /= count;
+          let A = 0;
+          let B = 0;
+          const halfL = 0.5 * this.cutLen;
+          for (let i = 0; i <= N; i++) {
+            const r = i * segLen - halfL;
+            A += r * (this.x[i] - cx);
+            B += r * (this.y[i] - cy);
+          }
+          const invLen = 1 / (Math.hypot(A, B) || 1);
+          const ux = A * invLen;
+          const uy = B * invLen;
+          for (let i = 0; i <= N; i++) {
+            const r = i * segLen - halfL;
+            const gx = cx + r * ux;
+            const gy = cy + r * uy;
+            this.x[i] += (gx - this.x[i]) * kShape;
+            this.y[i] += (gy - this.y[i]) * kShape;
           }
         }
 
-        // A. Inextensible distance constraints along potato ribbon
-        for (let i = 0; i < N; i++) {
-          const dx = this.x[i + 1] - this.x[i];
-          const dy = this.y[i + 1] - this.y[i];
-          const dist = Math.hypot(dx, dy) || 1e-5;
-          const err = (dist - segLen) / dist;
-          const pin0 = anchoredRoot && i <= 1;
-          const pin1 = anchoredRoot && i + 1 <= 1;
-          const w0 = pin0 ? 0.0 : pin1 ? 1.0 : 0.5;
-          const w1 = pin1 ? 0.0 : pin0 ? 1.0 : 0.5;
-          this.x[i] += dx * err * w0;
-          this.y[i] += dy * err * w0;
-          this.x[i + 1] -= dx * err * w1;
-          this.y[i + 1] -= dy * err * w1;
-        }
-
-        // B. Coarse-to-fine elastic bending rigidity (smooth arc, zero alternating ripples)
-        for (let b = 0; b < bendSpans.length; b++) {
-          const sp = bendSpans[b].step;
-          const baseW = bendSpans[b].weight;
+        // B. Local C1 smoothness so thin translucent wafers curve gracefully without contact kinks
+        for (let sp = 2; sp >= 1; sp--) {
+          const w = sp === 2 ? kLocalBend * 0.55 : kLocalBend;
           for (let i = sp; i <= N - sp; i++) {
-            const t = this.thick[i];
-            const turgor = Math.min(1.0, 0.28 + 0.54 * Math.pow(t / 1.15, 1.3));
-            const k = Math.min(0.68, baseW * turgor);
-
-            const mx = 0.5 * (this.x[i - sp] + this.x[i + sp]);
-            const my = 0.5 * (this.y[i - sp] + this.y[i + sp]);
-            const corrX = (mx - this.x[i]) * k;
-            const corrY = (my - this.y[i]) * k;
-
-            if (!(anchoredRoot && i <= 1)) {
+            const corrX = (0.5 * (this.x[i - sp] + this.x[i + sp]) - this.x[i]) * w;
+            const corrY = (0.5 * (this.y[i - sp] + this.y[i + sp]) - this.y[i]) * w;
+            if (!(anchoredRoot && i === 0)) {
               this.x[i] += corrX * 0.5;
               this.y[i] += corrY * 0.5;
             }
-            if (!(anchoredRoot && i - sp <= 1)) {
+            if (!(anchoredRoot && i - sp === 0)) {
               this.x[i - sp] -= corrX * 0.25;
               this.y[i - sp] -= corrY * 0.25;
             }
-            if (!(anchoredRoot && i + sp <= 1)) {
+            if (!(anchoredRoot && i + sp === 0)) {
               this.x[i + sp] -= corrX * 0.25;
               this.y[i + sp] -= corrY * 0.25;
             }
           }
         }
 
-        // C. Re-enforce stretch briefly after bending so slice length stays exact
+        // C. Inextensible arc-length preservation (exact slice length, zero rubbery stretch)
         for (let i = 0; i < N; i++) {
           const dx = this.x[i + 1] - this.x[i];
           const dy = this.y[i + 1] - this.y[i];
           const dist = Math.hypot(dx, dy) || 1e-5;
           const err = (dist - segLen) / dist;
-          const pin0 = anchoredRoot && i <= 1;
-          const pin1 = anchoredRoot && i + 1 <= 1;
-          const w0 = pin0 ? 0.0 : pin1 ? 1.0 : 0.5;
-          const w1 = pin1 ? 0.0 : pin0 ? 1.0 : 0.5;
+          const pin0 = anchoredRoot && i === 0;
+          const w0 = pin0 ? 0.0 : 0.5;
+          const w1 = pin0 ? 1.0 : 0.5;
           this.x[i] += dx * err * w0;
           this.y[i] += dy * err * w0;
           this.x[i + 1] -= dx * err * w1;
           this.y[i + 1] -= dy * err * w1;
         }
 
-        // D. Exact 6-Grind Cross-Section Collision, Wedging Push, Capillary Adhesion & Board Contact
-        for (let i = anchoredRoot ? 2 : 0; i <= N; i++) {
+        // D. Exact 6-Grind Blade Cross-Section Collision, Capillary Adhesion & Board Contact
+        for (let i = anchoredRoot ? 1 : 0; i <= N; i++) {
           const halfT = this.thick[i] * 0.5;
           const hAbove = this.y[i] - bladeTipY;
 
           if (hAbove >= -0.2 && hAbove <= BLADE_H_MM + 0.5) {
             const prof = getProfileWidthsAtHeight(Math.max(0, hAbove), grindId);
-            const profUp = getProfileWidthsAtHeight(Math.min(BLADE_H_MM, Math.max(0, hAbove) + 1.2), grindId);
             const xBladeLeft = bladeTipX - Math.max(0.0, prof.leftW);
-            const maxAllowedX = xBladeLeft - halfT - 0.04;
+            const margin = anchoredRoot ? 0.03 * Math.min(1, Math.max(0, hAbove) / 2.5) : 0.04;
+            const maxAllowedX = xBladeLeft - halfT - margin;
             const gap = maxAllowedX - this.x[i];
 
             if (gap < 0) {
               this.x[i] = maxAllowedX;
-              if (it === 0 && bladeVelY < -2) {
-                const slope = Math.max(0, (profUp.leftW - prof.leftW) / 1.2);
-                const kickScale =
-                  grindId === 'convex' ? 0.90 : grindId === 'widebevel' ? 0.78 : grindId === 'sgrind' ? 0.70 : 0.18;
-                this.x[i] -= slope * Math.min(35, -bladeVelY) * subDt * kickScale * cfg.curlScale;
-              }
-            } else if (adhesionScale > 0.02 && gap < 1.35 && this.thick[i] < 2.6) {
+            } else if (adhesionScale > 0.02 && gap < 1.25 && this.thick[i] < 2.6) {
               const localAdh = getLocalBladeAdhesion(hAbove, grindId) * adhesionScale;
-              if (localAdh > 0.02) {
-                const thinBoost = Math.min(1.8, 1.15 / Math.max(0.32, this.thick[i]));
-                const pull = Math.min(0.45, localAdh * thinBoost * 0.18);
+              if (localAdh > 0.04) {
+                const thinBoost = Math.min(1.6, 1.1 / Math.max(0.35, this.thick[i]));
+                const pull = Math.min(0.45, localAdh * thinBoost * 0.20);
                 this.x[i] += gap * pull;
-                // Wet tangential drag grips adhered flat slice against gravity
-                this.y[i] = this.py[i] + (this.y[i] - this.py[i]) * (1 - Math.min(0.88, localAdh * 0.80));
+                if (!anchoredRoot) {
+                  // Capillary wet grip holds full-flat slices statically against gravity while clinging
+                  this.y[i] = this.py[i] + (this.y[i] - this.py[i]) * (1 - Math.min(0.92, localAdh * 0.85));
+                }
               }
             }
           }
 
-          if (!anchoredRoot && this.y[i] < POTATO_H_MM) {
-            const wallLimit = wallX - halfT - 0.06;
-            if (this.x[i] > wallLimit) this.x[i] = wallLimit;
+          if (!anchoredRoot && this.y[i] < wallTopY) {
+            const wallLimit = wallX - halfT - 0.05;
+            if (this.x[i] > wallLimit) {
+              // Non-explosive penetration clamp: stops wall overlap without kicking the slice sideways
+              const dxWall = wallLimit - this.x[i];
+              this.x[i] = wallLimit;
+              this.px[i] += dxWall * 0.80;
+            }
           }
 
-          // Smooth damp Hinoki board contact (gentle slide, zero accordion pinning, zero bounce)
+          // Zero-bounce inelastic Hinoki cutting board contact
           const nodeFloor = floorBaseY + halfT + 0.06;
           if (this.y[i] < nodeFloor) {
             this.y[i] = nodeFloor;
-            this.x[i] = this.px[i] + (this.x[i] - this.px[i]) * 0.86;
+            this.hitFloor[i] = 1;
           }
         }
       }
 
-      // 3. Derive velocities cleanly from constrained motion
+      // 3. Derive velocities + Rigid-Mode-Preserving Overdamped Internal Dissipation
       for (let i = 0; i <= N; i++) {
-        if (anchoredRoot && i <= 1) {
+        if (anchoredRoot && i === 0) {
           this.vx[i] = 0;
           this.vy[i] = 0;
         } else {
           this.vx[i] = (this.x[i] - this.px[i]) / Math.max(subDt, 1e-4);
           this.vy[i] = (this.y[i] - this.py[i]) / Math.max(subDt, 1e-4);
+        }
+      }
+
+      if (anchoredRoot) {
+        // Quasi-static pivot tracking about kerf root: zero diving-board oscillation
+        let I = 0;
+        let L = 0;
+        for (let i = 1; i <= N; i++) {
+          const rx = this.x[i] - rootX;
+          const ry = this.y[i] - rootY;
+          I += rx * rx + ry * ry;
+          L += rx * this.vy[i] - ry * this.vx[i];
+        }
+        const omega = I > 1e-4 ? (L / I) * cutAngDamp : 0;
+        for (let i = 1; i <= N; i++) {
+          const rx = this.x[i] - rootX;
+          const ry = this.y[i] - rootY;
+          const vRigX = -omega * ry;
+          const vRigY = omega * rx;
+          this.vx[i] = vRigX + (this.vx[i] - vRigX) * intDefDamp;
+          this.vy[i] = vRigY + (this.vy[i] - vRigY) * intDefDamp;
+        }
+      } else {
+        // Preserve crisp rigid fall & tip-over rotation while overdamping internal elastic vibration
+        let cx = 0;
+        let cy = 0;
+        let vcmX = 0;
+        let vcmY = 0;
+        for (let i = 0; i <= N; i++) {
+          cx += this.x[i];
+          cy += this.y[i];
+          vcmX += this.vx[i];
+          vcmY += this.vy[i];
+        }
+        cx /= count;
+        cy /= count;
+        vcmX /= count;
+        vcmY /= count;
+
+        let I = 0;
+        let L = 0;
+        for (let i = 0; i <= N; i++) {
+          const rx = this.x[i] - cx;
+          const ry = this.y[i] - cy;
+          I += rx * rx + ry * ry;
+          L += rx * (this.vy[i] - vcmY) - ry * (this.vx[i] - vcmX);
+        }
+        const omega = I > 1e-4 ? (L / I) * rigAngDamp : 0;
+        vcmX *= rigLinDamp;
+        vcmY *= rigLinDamp;
+
+        for (let i = 0; i <= N; i++) {
+          const rx = this.x[i] - cx;
+          const ry = this.y[i] - cy;
+          const vRigX = vcmX - omega * ry;
+          const vRigY = vcmY + omega * rx;
+          this.vx[i] = vRigX + (this.vx[i] - vRigX) * intDefDamp;
+          this.vy[i] = vRigY + (this.vy[i] - vRigY) * intDefDamp;
+
+          if (this.hitFloor[i]) {
+            if (this.vy[i] < 0) this.vy[i] = 0;
+            this.vy[i] *= 0.04;
+            this.vx[i] *= floorSlideDamp;
+          }
           const spd = Math.hypot(this.vx[i], this.vy[i]);
           if (spd > 240) {
             const sc = 240 / spd;
@@ -413,7 +508,7 @@ export class XpbdSliceChain {
     const pos = geom.attributes.position;
     const N = this.count - 1;
 
-    // 1-pass endpoint-preserving smoothing eliminates any sub-millimeter ripple along curved potato flesh
+    // Light endpoint-preserving smoothing preserves crisp slab straightness while removing any sub-mm contact kink
     const sx = new Float32Array(this.count);
     const sy = new Float32Array(this.count);
     sx[0] = this.x[0];
@@ -421,8 +516,8 @@ export class XpbdSliceChain {
     sx[N] = this.x[N];
     sy[N] = this.y[N];
     for (let i = 1; i < N; i++) {
-      sx[i] = 0.25 * this.x[i - 1] + 0.5 * this.x[i] + 0.25 * this.x[i + 1];
-      sy[i] = 0.25 * this.y[i - 1] + 0.5 * this.y[i] + 0.25 * this.y[i + 1];
+      sx[i] = 0.20 * this.x[i - 1] + 0.60 * this.x[i] + 0.20 * this.x[i + 1];
+      sy[i] = 0.20 * this.y[i - 1] + 0.60 * this.y[i] + 0.20 * this.y[i + 1];
     }
 
     for (let i = 0; i <= N; i++) {
@@ -468,7 +563,7 @@ export class XpbdSliceChain {
       const h = this.y[i] - (floorBaseY + this.thick[i] * 0.5 + 0.06);
       if (h > maxHeight) maxHeight = h;
     }
-    return maxHeight < 1.6;
+    return maxHeight < 1.2;
   }
 }
 
@@ -579,7 +674,7 @@ export class SliceRibbonManager {
     const floorBaseY = Math.min(3, this.restingSlices.length) * 0.72;
 
     if (!clingsToBlade) {
-      chain.applyTipOverImpulse(3.2, 16);
+      chain.applyTipOverImpulse(1.5, 4);
     }
 
     this.fallingState = {
@@ -588,6 +683,7 @@ export class SliceRibbonManager {
       geom,
       chain,
       wallX: wallX + thicknessMm,
+      wallTopY: POTATO_H_MM,
       grindId,
       thicknessMm,
       clingsToBlade,
@@ -615,8 +711,8 @@ export class SliceRibbonManager {
         })();
     this.activeChain.reset();
 
-    // Soft viscoelastic tear release: gentle outward tip-over, ZERO brittle bounce
-    chain.applyTipOverImpulse(2.4, 12);
+    // Firm broken potato piece tips cleanly away and drops dead-flat with zero bounce
+    chain.applyTipOverImpulse(1.4, 6);
 
     const avgThick = notchPath.reduce((s, p) => s + p.x, 0) / notchPath.length;
     const geom = buildRibbonGeometry(RIBBON_ROWS);
@@ -633,6 +729,7 @@ export class SliceRibbonManager {
       geom,
       chain,
       wallX,
+      wallTopY: Math.max(0, failY - 0.5),
       grindId,
       thicknessMm: avgThick,
       clingsToBlade: false,
@@ -657,7 +754,7 @@ export class SliceRibbonManager {
         adhScale = 0.0;
         if (!fs.peelTriggered) {
           fs.peelTriggered = true;
-          fs.chain.applyTipOverImpulse(4.0, 22);
+          fs.chain.applyTipOverImpulse(1.8, 5);
         }
       }
     }
@@ -667,9 +764,9 @@ export class SliceRibbonManager {
       rootX: 0,
       rootY: 0,
       wallX: fs.wallX,
+      wallTopY: fs.wallTopY,
       bladeTipX: bladeTipXMm,
       bladeTipY: bladeTipYMm,
-      bladeVelY: 0,
       grindId: fs.grindId,
       adhesionScale: adhScale,
       floorBaseY: fs.floorBaseY

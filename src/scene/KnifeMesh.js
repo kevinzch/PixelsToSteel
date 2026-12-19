@@ -49,7 +49,6 @@ export class KnifeMesh {
 
     this._buildBlade('flat');
     this._buildHandle(walnutMaps);
-    this._buildLiquidFilm();
   }
 
   setGrind(grindId) {
@@ -76,6 +75,7 @@ export class KnifeMesh {
     if (this.stressRim) {
       this.group.remove(this.stressRim);
       this.stressRim.geometry.dispose();
+      this.stressRim.material.dispose();
     }
 
     const NZ = 18;
@@ -430,56 +430,13 @@ export class KnifeMesh {
     this.group.add(handleGroup);
   }
 
-  _buildLiquidFilm() {
-    const filmGeom = new THREE.PlaneGeometry(BLADE_LEN_MM * 0.85, 1, 1, 1);
-    filmGeom.rotateY(-Math.PI / 2);
-    this.filmMat = new THREE.MeshStandardMaterial({
-      color: 0x93c5fd,
-      roughness: 0.10,
-      metalness: 0.15,
-      transparent: true,
-      opacity: 0.0,
-      side: THREE.DoubleSide,
-      depthWrite: false
-    });
-    this.filmMesh = new THREE.Mesh(filmGeom, this.filmMat);
-    this.filmMesh.position.set(-0.2, 0, -6);
-    this.group.add(this.filmMesh);
-  }
-
-  updateVisualState(tipXMm, tipYMm, submergedDepthMm, stress) {
+  updateVisualState(tipXMm, tipYMm, stress) {
     this.group.position.set(tipXMm, tipYMm, 0);
 
     if (stress > 0.65) {
       this.stressRimMat.opacity = Math.min(0.85, (stress - 0.65) * 2.4);
     } else {
       this.stressRimMat.opacity = 0;
-    }
-
-    const cfg = (GRIND_DEFS[this.grindId] || GRIND_DEFS.flat).physics;
-    if (submergedDepthMm > 1.5) {
-      const h = Math.min(BLADE_H_MM * cfg.filmMaxRatio, submergedDepthMm);
-      const midY = h * 0.5;
-      const leftAtMid = getProfileWidthsAtHeight(midY, this.grindId).leftW;
-      const leftAtTop = getProfileWidthsAtHeight(h, this.grindId).leftW;
-      const bevelSlopeAngle = Math.atan2(Math.max(0, leftAtTop), Math.max(1, h));
-
-      this.filmMesh.scale.set(1, h, 1);
-      this.filmMesh.position.set(-Math.max(0, leftAtMid) - 0.14, midY, -6);
-      this.filmMesh.rotation.z = -bevelSlopeAngle;
-
-      const suctionFactor = Math.max(0.28, cfg.suctionScale);
-      this.filmMat.opacity = Math.min(0.68, (0.16 + (h / BLADE_H_MM) * 0.50) * suctionFactor);
-
-      if (stress > 0.70) {
-        this.filmMat.color.setHex(0xf87171);
-      } else if (stress > 0.40) {
-        this.filmMat.color.setHex(0xfbbf24);
-      } else {
-        this.filmMat.color.setHex(0x7dd3fc);
-      }
-    } else {
-      this.filmMat.opacity = 0;
     }
   }
 }

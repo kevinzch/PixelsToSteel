@@ -2,45 +2,20 @@ import * as THREE from 'three';
 import {
   POTATO_H_MM,
   BLADE_H_MM,
-  GRIND_DEFS,
   getProfileWidthsAtHeight
 } from '../constants/grinds.js';
 
-const RIBBON_ROWS = 28;
+import { sample, worldX, measure } from '../physics/SurfaceProfile.js';
+
+import { SliceDetail } from './SliceDetail.js';
+import { WetFilm } from '../physics/WetFilm.js';
+import { AttachedStrip, STRIP_NODES, compliance } from '../physics/PotatoMaterial.js';
+
+const RIBBON_ROWS = STRIP_NODES - 1;
 const NODE_COUNT = RIBBON_ROWS + 1;
 const SLICE_FRONT_Z = 17.8;
 const SLICE_BACK_Z = -32.2;
 const GRAVITY_MM_S2 = 2200;
-
-function samplePathXAt(path, yMm) {
-  if (!path || path.length === 0) return 0.5;
-  const topPt = path[0];
-  const botPt = path[path.length - 1];
-  if (yMm >= topPt.y) return topPt.x;
-  if (yMm <= botPt.y) return botPt.x;
-  for (let i = 0; i < path.length - 1; i++) {
-    const p0 = path[i];
-    const p1 = path[i + 1];
-    if (p0.y >= yMm && p1.y <= yMm) {
-      const span = p0.y - p1.y;
-      if (span < 1e-4) return p1.x;
-      const u = (p0.y - yMm) / span;
-      return p0.x + (p1.x - p0.x) * u;
-    }
-  }
-  return botPt.x;
-}
-
-function getLocalBladeAdhesion(hAboveTipMm, grindId) {
-  const t = Math.max(0, Math.min(1, hAboveTipMm / BLADE_H_MM));
-  if (grindId === 'flat') return t <= 0.94 ? 1.0 : 0.25;
-  if (grindId === 'hollow') return t <= 0.62 ? 0.62 : 0.14;
-  if (grindId === 'convex') return 0.18;
-  if (grindId === 'widebevel') return t <= 0.40 ? 0.72 : 0.05;
-  if (grindId === 'sgrind') return t <= 0.20 ? 0.30 : t <= 0.82 ? 0.0 : 0.12;
-  if (grindId === 'singlebevel') return t <= 0.10 ? 0.30 : t <= 0.88 ? 0.04 : 0.12;
-  return 0.5;
-}
 
 function buildRibbonGeometry(rows, zFront = SLICE_FRONT_Z, zBack = SLICE_BACK_Z) {
   const geom = new THREE.BufferGeometry();
@@ -96,23 +71,14 @@ export class XpbdSliceChain {
     this.vx = new Float32Array(count);
     this.vy = new Float32Array(count);
     this.thick = new Float32Array(count);
+    this.smoothX = new Float32Array(count);
+    this.smoothY = new Float32Array(count);
     this.hitFloor = new Uint8Array(count);
+    this.flex = new Float32Array(count);
+    this.lambdaX = new Float32Array(count);
+    this.lambdaY = new Float32Array(count);
     this.cutLen = 0;
     this.initialized = false;
-  }
-
-  clone() {
-    const c = new XpbdSliceChain(this.count);
-    c.x.set(this.x);
-    c.y.set(this.y);
-    c.px.set(this.px);
-    c.py.set(this.py);
-    c.vx.set(this.vx);
-    c.vy.set(this.vy);
-    c.thick.set(this.thick);
-    c.cutLen = this.cutLen;
-    c.initialized = this.initialized;
-    return c;
   }
 
   reset() {
@@ -121,6 +87,31 @@ export class XpbdSliceChain {
     this.vx.fill(0);
     this.vy.fill(0);
     this.hitFloor.fill(0);
+  }
+
+  copyStrip(strip) {
+    this.initialized = true;
+    this.cutLen = strip.length;
+    this.x.set(strip.x);
+    this.y.set(strip.y);
+    this.vx.set(strip.vx);
+    this.vy.set(strip.vy);
+    this.thick.set(strip.thick);
+  }
+
+  // Re-sample an interval in the deformed material without straightening it.
+  copyRange(strip, start, end) {
+    this.initialized = true;
+    this.cutLen = end - start;
+    const N = this.count - 1;
+    for (let i = 0; i <= N; i++) {
+      const index = (N * start + i * this.cutLen) / strip.length;
+      const j = Math.min(N - 1, Math.floor(index));
+      const f = index - j;
+      for (const key of ['x','y','vx','vy','thick']) {
+        this[key][i] = strip[key][j] * (1 - f) + strip[key][j+1] * f;
+      }
+    }
   }
 
   applyTipOverImpulse(omegaRadS, slideLeftMmS = 5) {
@@ -139,9 +130,9 @@ export class XpbdSliceChain {
     if (!this.initialized || newLen < this.cutLen - 2.0) {
       for (let i = 0; i <= N; i++) {
         const y = tipYMm + (i / N) * newLen;
-        const t = Math.max(0.14, samplePathXAt(path, y));
+        const t = sample(path, y);
         this.thick[i] = t;
-        this.x[i] = wallX + t * 0.5;
+        this.x[i] = sample(path, y, 'base', wallX) + t * 0.5;
         this.y[i] = y;
         this.px[i] = this.x[i];
         this.py[i] = this.y[i];
@@ -163,7 +154,7 @@ export class XpbdSliceChain {
       for (let i = 0; i <= N; i++) {
         const uNew = i / N;
         const yMat = tipYMm + uNew * newLen;
-        const t = Math.max(0.14, samplePathXAt(path, yMat));
+        const t = sample(path, yMat);
         this.thick[i] = t;
 
         const distFromTop = (1 - uNew) * newLen;
@@ -178,7 +169,7 @@ export class XpbdSliceChain {
           this.vx[i] = oldVx[i0] + (oldVx[i1] - oldVx[i0]) * f;
           this.vy[i] = oldVy[i0] + (oldVy[i1] - oldVy[i0]) * f;
         } else {
-          this.x[i] = wallX + t * 0.5;
+          this.x[i] = sample(path, yMat, 'base', wallX) + t * 0.5;
           this.y[i] = yMat;
           this.vx[i] = 0;
           this.vy[i] = 0;
@@ -192,47 +183,42 @@ export class XpbdSliceChain {
 
   solveStep(dt, opts) {
     const {
-      anchoredRoot,
-      rootX,
-      rootY,
       wallX,
       wallTopY = POTATO_H_MM,
+      wallProfile,
       bladeTipX,
       bladeTipY,
+      contactEnabled = true,
       grindId,
-      adhesionScale,
+      film,
       floorBaseY
     } = opts;
 
     const count = this.count;
     const N = count - 1;
-    const segLen = Math.max(0.14, this.cutLen / N);
-    // Frame-rate-independent 120Hz substeps so low-FPS WebGL and 120Hz desktop behave identically
+    const segLen = this.cutLen / N;
+    // The main loop passes a fixed 1/120 s tick. Split it for constraint stability.
     const clampedDt = Math.min(0.05, Math.max(0.001, dt));
     const subSteps = Math.max(2, Math.min(8, Math.ceil(clampedDt / (1 / 120))));
     const subDt = clampedDt / subSteps;
     const iters = 10;
 
-    let thickSum = 0;
-    for (let i = 0; i < count; i++) thickSum += this.thick[i];
-    const avgThick = thickSum / count;
-
-    // Firm raw-potato bending rigidity scales strongly with slice thickness (EI ~ h^3)
-    const hNorm = Math.max(0, Math.min(1, (avgThick - 0.22) / 1.55));
-    const kShape = anchoredRoot
-      ? 0.06 + 0.74 * Math.pow(hNorm, 1.40)
-      : 0.10 + 0.80 * Math.pow(hNorm, 1.30);
-    const kLocalBend = 0.24 + 0.28 * hNorm;
+    // Local flexibility stays attached to the material after separation.
+    for (let i = 0; i <= N; i++) this.flex[i] = compliance(this.thick[i]);
 
     // Rigid-mode-preserving overdamped internal dissipation kills 100% of jelly/rubber wobble
     const rigLinDamp = Math.exp(-1.5 * subDt);
     const rigAngDamp = Math.exp(-2.2 * subDt);
     const intDefDamp = Math.exp(-90.0 * subDt);
-    const cutAngDamp = Math.exp(-34.0 * subDt);
     const floorSlideDamp = Math.exp(-12.0 * subDt);
 
     for (let s = 0; s < subSteps; s++) {
+      // Clear existing overlap before predicting velocities (e.g. a stack).
+      const lift = floorBaseY + 0.06 - this.y[0];
+      if (lift > 0) for (let i = 0; i <= N; i++) this.y[i] += lift;
       this.hitFloor.fill(0);
+      this.lambdaX.fill(0);
+      this.lambdaY.fill(0);
 
       const rodDx = this.x[N] - this.x[0];
       const rodDy = this.y[N] - this.y[0];
@@ -243,20 +229,12 @@ export class XpbdSliceChain {
       for (let i = 0; i <= N; i++) {
         this.px[i] = this.x[i];
         this.py[i] = this.y[i];
-        if (anchoredRoot && i === 0) continue;
-
-        let effGrav = GRAVITY_MM_S2;
-        if (anchoredRoot) {
-          // Raw potato cellular turgor holds the cut wafer firmly upright; only paper-thin slices drape slightly
-          const turgor = Math.min(0.995, 0.86 + 0.135 * hNorm);
-          effGrav = GRAVITY_MM_S2 * (1 - turgor);
-        } else if (adhesionScale > 0.35) {
-          effGrav = GRAVITY_MM_S2 * 0.025;
-        }
+        const hold = Math.min(1, (film?.bond[i] || 0) * 2);
+        const effGrav = GRAVITY_MM_S2 * (1 - 0.97 * hold);
         this.vy[i] -= effGrav * subDt;
 
         // Subtle instability bias only when nearly dead-vertical so a free slice never balances on edge
-        if (!anchoredRoot && adhesionScale < 0.20 && tiltLeft < 0.26) {
+        if (!hold && tiltLeft < 0.26) {
           const hAboveFloor = this.y[i] - (floorBaseY + this.thick[i] * 0.5 + 0.5);
           if (hAboveFloor > 1.0) {
             const armFrac = i / N;
@@ -269,47 +247,9 @@ export class XpbdSliceChain {
         this.y[i] += this.vy[i] * subDt;
       }
 
-      // 2. Constraint Solver Loop (Exact 2D Procrustes Rigid-Rod Shape Matching + Contacts)
+      // A weak shape fit stabilizes detached slices, especially thick blocks.
       for (let it = 0; it < iters; it++) {
-        if (anchoredRoot) {
-          this.x[0] = rootX;
-          this.y[0] = rootY;
-        }
-
-        // A. Global 2D Procrustes Rigid-Rod Shape Matching (firm potato slab integrity, zero squish)
-        if (anchoredRoot) {
-          let A = 0;
-          let B = 0;
-          for (let i = 1; i <= N; i++) {
-            const r = i * segLen;
-            A += r * (this.x[i] - rootX);
-            B += r * (this.y[i] - rootY);
-          }
-          const invLen = 1 / (Math.hypot(A, B) || 1);
-          let ux = A * invLen;
-          let uy = B * invLen;
-          if (uy < 0.25) {
-            uy = 0.25;
-            const l2 = Math.hypot(ux, uy) || 1;
-            ux /= l2;
-            uy /= l2;
-          }
-          // Light upright turgor at kerf hinge so non-adhered firm slice rests cleanly against bevel without drifting
-          if (it === 0) {
-            const restore = 0.012 * (0.4 + 0.6 * hNorm);
-            ux *= 1 - restore;
-            const l3 = Math.hypot(ux, uy) || 1;
-            ux /= l3;
-            uy /= l3;
-          }
-          for (let i = 1; i <= N; i++) {
-            const r = i * segLen;
-            const gx = rootX + r * ux;
-            const gy = rootY + r * uy;
-            this.x[i] += (gx - this.x[i]) * kShape;
-            this.y[i] += (gy - this.y[i]) * kShape;
-          }
-        } else {
+        {
           let cx = 0;
           let cy = 0;
           for (let i = 0; i <= N; i++) {
@@ -333,30 +273,28 @@ export class XpbdSliceChain {
             const r = i * segLen - halfL;
             const gx = cx + r * ux;
             const gy = cy + r * uy;
-            this.x[i] += (gx - this.x[i]) * kShape;
-            this.y[i] += (gy - this.y[i]) * kShape;
+            const fit = 0.00035 + 0.45 * (1 - this.flex[i]) ** 6;
+            this.x[i] += (gx - this.x[i]) * fit;
+            this.y[i] += (gy - this.y[i]) * fit;
           }
         }
 
-        // B. Local C1 smoothness so thin translucent wafers curve gracefully without contact kinks
-        for (let sp = 2; sp >= 1; sp--) {
-          const w = sp === 2 ? kLocalBend * 0.55 : kLocalBend;
-          for (let i = sp; i <= N - sp; i++) {
-            const corrX = (0.5 * (this.x[i - sp] + this.x[i + sp]) - this.x[i]) * w;
-            const corrY = (0.5 * (this.y[i - sp] + this.y[i + sp]) - this.y[i]) * w;
-            if (!(anchoredRoot && i === 0)) {
-              this.x[i] += corrX * 0.5;
-              this.y[i] += corrY * 0.5;
-            }
-            if (!(anchoredRoot && i - sp === 0)) {
-              this.x[i - sp] -= corrX * 0.25;
-              this.y[i - sp] -= corrY * 0.25;
-            }
-            if (!(anchoredRoot && i + sp === 0)) {
-              this.x[i + sp] -= corrX * 0.25;
-              this.y[i + sp] -= corrY * 0.25;
-            }
-          }
+        // XPBD midpoint constraints. Each axis has its own multiplier,
+        // accumulated across iterations and cleared once per substep.
+        for (let i = 1; i < N; i++) {
+          const alpha = (0.000002 + 0.00014 * this.flex[i] ** 2) / (subDt * subDt);
+          const cx = this.x[i] - 0.5 * (this.x[i - 1] + this.x[i + 1]);
+          const cy = this.y[i] - 0.5 * (this.y[i - 1] + this.y[i + 1]);
+          const dx = -(cx + alpha * this.lambdaX[i]) / (1.5 + alpha);
+          const dy = -(cy + alpha * this.lambdaY[i]) / (1.5 + alpha);
+          this.lambdaX[i] += dx;
+          this.lambdaY[i] += dy;
+          this.x[i] += dx;
+          this.y[i] += dy;
+          this.x[i - 1] -= 0.5 * dx;
+          this.y[i - 1] -= 0.5 * dy;
+          this.x[i + 1] -= 0.5 * dx;
+          this.y[i + 1] -= 0.5 * dy;
         }
 
         // C. Inextensible arc-length preservation (exact slice length, zero rubbery stretch)
@@ -365,9 +303,7 @@ export class XpbdSliceChain {
           const dy = this.y[i + 1] - this.y[i];
           const dist = Math.hypot(dx, dy) || 1e-5;
           const err = (dist - segLen) / dist;
-          const pin0 = anchoredRoot && i === 0;
-          const w0 = pin0 ? 0.0 : 0.5;
-          const w1 = pin0 ? 1.0 : 0.5;
+          const w0 = 0.5, w1 = 0.5;
           this.x[i] += dx * err * w0;
           this.y[i] += dy * err * w0;
           this.x[i + 1] -= dx * err * w1;
@@ -375,35 +311,32 @@ export class XpbdSliceChain {
         }
 
         // D. Exact 6-Grind Blade Cross-Section Collision, Capillary Adhesion & Board Contact
-        for (let i = anchoredRoot ? 1 : 0; i <= N; i++) {
+        for (let i = 0; i <= N; i++) {
           const halfT = this.thick[i] * 0.5;
           const hAbove = this.y[i] - bladeTipY;
 
-          if (hAbove >= -0.2 && hAbove <= BLADE_H_MM + 0.5) {
+          if (contactEnabled && hAbove >= -0.2 && hAbove <= BLADE_H_MM + 0.5) {
             const prof = getProfileWidthsAtHeight(Math.max(0, hAbove), grindId);
             const xBladeLeft = bladeTipX - Math.max(0.0, prof.leftW);
-            const margin = anchoredRoot ? 0.03 * Math.min(1, Math.max(0, hAbove) / 2.5) : 0.04;
+            const margin = 0.04;
             const maxAllowedX = xBladeLeft - halfT - margin;
             const gap = maxAllowedX - this.x[i];
 
             if (gap < 0) {
               this.x[i] = maxAllowedX;
-            } else if (adhesionScale > 0.02 && gap < 1.25 && this.thick[i] < 2.6) {
-              const localAdh = getLocalBladeAdhesion(hAbove, grindId) * adhesionScale;
-              if (localAdh > 0.04) {
-                const thinBoost = Math.min(1.6, 1.1 / Math.max(0.35, this.thick[i]));
-                const pull = Math.min(0.45, localAdh * thinBoost * 0.20);
-                this.x[i] += gap * pull;
-                if (!anchoredRoot) {
-                  // Capillary wet grip holds full-flat slices statically against gravity while clinging
-                  this.y[i] = this.py[i] + (this.y[i] - this.py[i]) * (1 - Math.min(0.92, localAdh * 0.85));
-                }
-              }
+            }
+            // Remaining bridges constrain only their own row. Normal pull
+            // closes a small gap and tangential drag limits sliding.
+            const seal = film?.bond[i] || 0;
+            if (seal > 0 && gap < 1.18) {
+              this.x[i] += Math.max(0, gap) * (0.14 + 0.40 * seal);
+              this.y[i] += (this.py[i] - this.y[i]) * Math.min(0.86, 1.2 * seal);
             }
           }
 
-          if (!anchoredRoot && this.y[i] < wallTopY) {
-            const wallLimit = wallX - halfT - 0.05;
+          if (this.y[i] < wallTopY) {
+            const edgeX = wallProfile ? worldX(wallProfile, this.y[i], wallX) : wallX;
+            const wallLimit = edgeX - halfT - 0.05;
             if (this.x[i] > wallLimit) {
               // Non-explosive penetration clamp: stops wall overlap without kicking the slice sideways
               const dxWall = wallLimit - this.x[i];
@@ -413,7 +346,10 @@ export class XpbdSliceChain {
           }
 
           // Zero-bounce inelastic Hinoki cutting board contact
-          const nodeFloor = floorBaseY + halfT + 0.06;
+          // Only the vertical projection of the local half-width rests on the board.
+          const a = Math.max(0, i - 1), b = Math.min(N, i + 1);
+          const dx = this.x[b] - this.x[a], dy = this.y[b] - this.y[a];
+          const nodeFloor = floorBaseY + halfT * Math.abs(dx) / (Math.hypot(dx, dy) || 1) + 0.06;
           if (this.y[i] < nodeFloor) {
             this.y[i] = nodeFloor;
             this.hitFloor[i] = 1;
@@ -423,35 +359,11 @@ export class XpbdSliceChain {
 
       // 3. Derive velocities + Rigid-Mode-Preserving Overdamped Internal Dissipation
       for (let i = 0; i <= N; i++) {
-        if (anchoredRoot && i === 0) {
-          this.vx[i] = 0;
-          this.vy[i] = 0;
-        } else {
-          this.vx[i] = (this.x[i] - this.px[i]) / Math.max(subDt, 1e-4);
-          this.vy[i] = (this.y[i] - this.py[i]) / Math.max(subDt, 1e-4);
-        }
+        this.vx[i] = (this.x[i] - this.px[i]) / subDt;
+        this.vy[i] = (this.y[i] - this.py[i]) / subDt;
       }
 
-      if (anchoredRoot) {
-        // Quasi-static pivot tracking about kerf root: zero diving-board oscillation
-        let I = 0;
-        let L = 0;
-        for (let i = 1; i <= N; i++) {
-          const rx = this.x[i] - rootX;
-          const ry = this.y[i] - rootY;
-          I += rx * rx + ry * ry;
-          L += rx * this.vy[i] - ry * this.vx[i];
-        }
-        const omega = I > 1e-4 ? (L / I) * cutAngDamp : 0;
-        for (let i = 1; i <= N; i++) {
-          const rx = this.x[i] - rootX;
-          const ry = this.y[i] - rootY;
-          const vRigX = -omega * ry;
-          const vRigY = omega * rx;
-          this.vx[i] = vRigX + (this.vx[i] - vRigX) * intDefDamp;
-          this.vy[i] = vRigY + (this.vy[i] - vRigY) * intDefDamp;
-        }
-      } else {
+      {
         // Preserve crisp rigid fall & tip-over rotation while overdamping internal elastic vibration
         let cx = 0;
         let cy = 0;
@@ -509,8 +421,7 @@ export class XpbdSliceChain {
     const N = this.count - 1;
 
     // Light endpoint-preserving smoothing preserves crisp slab straightness while removing any sub-mm contact kink
-    const sx = new Float32Array(this.count);
-    const sy = new Float32Array(this.count);
+    const sx = this.smoothX, sy = this.smoothY;
     sx[0] = this.x[0];
     sy[0] = this.y[0];
     sx[N] = this.x[N];
@@ -546,6 +457,8 @@ export class XpbdSliceChain {
     }
     pos.needsUpdate = true;
     geom.computeVertexNormals();
+    // Detached meshes keep normal culling as they bend and fall.
+    geom.computeBoundingSphere();
   }
 
   getMaxSpeed() {
@@ -577,13 +490,32 @@ export class SliceRibbonManager {
     this.activeMaterial = this._createSliceMaterial(1.0);
     this.activeGeom = buildRibbonGeometry(RIBBON_ROWS);
     this.activeMesh = new THREE.Mesh(this.activeGeom, this.activeMaterial);
+    // The rooted strip grows from a point and must remain in both camera passes.
+    this.activeMesh.frustumCulled = false;
+    this.activeDetail = new SliceDetail(this.activeMesh, NODE_COUNT);
     this.activeMesh.castShadow = true;
     this.activeMesh.receiveShadow = true;
     this.activeMesh.visible = false;
     this.parentGroup.add(this.activeMesh);
 
-    this.fallingState = null;
+    this.fallingSlices = [];
     this.restingSlices = [];
+  }
+
+  get fallingState() {
+    return this.fallingSlices.at(-1) ?? null;
+  }
+
+  // Once a new attempt starts, earlier slices fall independently. They must
+  // never follow the new pointer or be lost when another slice detaches.
+  releasePreviousCut() {
+    const fs = this.fallingState;
+    if (!fs || fs.released) return;
+    fs.released = true;
+    if (fs.film?.count) {
+      fs.film.reset();
+      fs.chain.applyTipOverImpulse(1.2, 3);
+    }
   }
 
   _createSliceMaterial(thicknessMm) {
@@ -608,11 +540,14 @@ export class SliceRibbonManager {
   }
 
   resetActive() {
+    this.peelResult = null;
+    this.currentStrip = null;
     this.activeMesh.visible = false;
     this.activeChain.reset();
+    this.preview?.reset();
   }
 
-  updateActiveCut(dt, wallX, cutPath, tipXMm, tipYMm, bladeVelY, avgThicknessMm, grindId = 'flat') {
+  updateActiveCut(dt, wallX, cutPath, tipXMm, tipYMm, bladeVelY, avgThicknessMm, grindId = 'flat', strip = null) {
     if (!cutPath || cutPath.length < 2) {
       this.activeMesh.visible = false;
       this.activeChain.reset();
@@ -627,38 +562,42 @@ export class SliceRibbonManager {
     this.activeMaterial.transparent = ultraThin || thin;
     this.activeMaterial.opacity = ultraThin ? 0.80 : thin ? 0.92 : 1.0;
 
-    this.activeChain.syncActiveCutLength(wallX, cutPath, tipYMm);
-    const rootThick = Math.max(0.14, samplePathXAt(cutPath, tipYMm));
-    const rootX = wallX + rootThick * 0.5;
-
-    this.activeChain.solveStep(dt, {
-      anchoredRoot: true,
-      rootX,
-      rootY: tipYMm,
-      wallX,
-      bladeTipX: tipXMm,
-      bladeTipY: tipYMm,
-      bladeVelY,
-      grindId,
-      adhesionScale: 1.0,
-      floorBaseY: 0
-    });
-
-    this.activeChain.writeToGeometry(this.activeGeom);
+    if (!strip) {
+      // Standalone previews (including the original replay harness).
+      this.preview ??= new AttachedStrip();
+      strip = this.preview;
+      strip.solve(dt, cutPath, tipXMm, tipYMm, bladeVelY, grindId, wallX);
+    }
+    this.currentStrip = strip;
+    this.activeChain.copyStrip(strip);
   }
 
-  spawnCompletedSlice(wallX, path, thicknessMm, grindId = 'flat') {
+  syncGeometry() {
+    if (this.activeMesh.visible) {
+      this.activeChain.writeToGeometry(this.activeGeom);
+      this.activeDetail.update(this.activeGeom, this.activeChain.cutLen, this.currentStrip?.film, this.currentStrip?.damage);
+    }
+    for (const fs of this.fallingSlices) {
+      fs.chain.writeToGeometry(fs.geom);
+      fs.detail?.update(fs.geom, fs.chain.cutLen, fs.film, fs.flaw);
+    }
+  }
+
+  _detachChain(wallX, path, endY) {
+    this.releasePreviousCut();
+    // The terminal event can arrive between renders. Transfer the chain only
+    // after its final segment has been synchronized with the event profile.
+    this.currentStrip = null;
+    const chain = this.activeChain;
+    chain.syncActiveCutLength(wallX, path, endY);
+    this.activeChain = new XpbdSliceChain(NODE_COUNT);
     this.activeMesh.visible = false;
+    return chain;
+  }
 
-    const chain = this.activeChain.initialized
-      ? this.activeChain.clone()
-      : (() => {
-          const c = new XpbdSliceChain(NODE_COUNT);
-          c.syncActiveCutLength(wallX, path, 0);
-          return c;
-        })();
-
-    this.activeChain.reset();
+  spawnCompletedSlice(wallX, path, thicknessMm, grindId = 'flat', strip = null) {
+    if (strip) this.activeChain.copyStrip(strip);
+    const chain = this._detachChain(wallX, path, 0);
 
     const geom = buildRibbonGeometry(RIBBON_ROWS);
     chain.writeToGeometry(geom);
@@ -668,53 +607,57 @@ export class SliceRibbonManager {
     mesh.receiveShadow = true;
     this.parentGroup.add(mesh);
 
-    const cfg = (GRIND_DEFS[grindId] || GRIND_DEFS.flat).physics;
-    const clingsToBlade = cfg.clingMaxMm > 0 && thicknessMm <= cfg.clingMaxMm;
-    const clingDuration = clingsToBlade ? cfg.clingDuration : 0;
+    const flaw = strip?.damage.crack ? { depth:strip.damage.depth, side:strip.damage.side, crack:strip.damage.crack } : null;
+    const film = strip?.film.detach(chain.cutLen) ?? new WetFilm(NODE_COUNT);
     const floorBaseY = Math.min(3, this.restingSlices.length) * 0.72;
 
-    if (!clingsToBlade) {
+    this.peelResult = { initial: film.length, remaining: film.length, seconds: 0 };
+    if (!film.count) {
       chain.applyTipOverImpulse(1.5, 4);
     }
 
-    this.fallingState = {
+    this.fallingSlices.push({
+      released: false,
       type: 'success',
       mesh,
       geom,
       chain,
-      wallX: wallX + thicknessMm,
+      wallX,
+      wallProfile: path,
       wallTopY: POTATO_H_MM,
       grindId,
       thicknessMm,
-      clingsToBlade,
-      clingDuration,
-      peelTriggered: false,
+      film,
+      detail: new SliceDetail(mesh, NODE_COUNT),
+      flaw,
+      peel: this.peelResult,
+      peelSeconds: 0,
       floorBaseY,
       timer: 0
-    };
+    });
   }
 
-  spawnBrokenSlice(wallX, notchPath, grindId = 'flat') {
+  spawnBrokenSlice(wallX, notchPath, grindId = 'flat', strip = null) {
     this.activeMesh.visible = false;
     if (!notchPath || notchPath.length < 2) {
       this.activeChain.reset();
       return;
     }
 
-    const failY = notchPath[notchPath.length - 1].y;
-    const chain = this.activeChain.initialized
-      ? this.activeChain.clone()
-      : (() => {
-          const c = new XpbdSliceChain(NODE_COUNT);
-          c.syncActiveCutLength(wallX, notchPath, failY);
-          return c;
-        })();
-    this.activeChain.reset();
+    const failY = notchPath.at(-1).y;
+    const retained = strip ? strip.length - (POTATO_H_MM - failY) : 0;
+    if (retained > 1e-5) this.activeChain.copyRange(strip, retained, strip.length);
+    else if (strip) this.activeChain.copyStrip(strip);
+    const chain = this._detachChain(wallX, notchPath, failY);
+    if (retained > 1e-5) {
+      this.activeChain.copyRange(strip, 0, retained);
+      this.activeMesh.visible = true;
+    }
 
     // Firm broken potato piece tips cleanly away and drops dead-flat with zero bounce
     chain.applyTipOverImpulse(1.4, 6);
 
-    const avgThick = notchPath.reduce((s, p) => s + p.x, 0) / notchPath.length;
+    const avgThick = measure(notchPath).mean;
     const geom = buildRibbonGeometry(RIBBON_ROWS);
     chain.writeToGeometry(geom);
     const mat = this._createSliceMaterial(avgThick);
@@ -723,7 +666,8 @@ export class SliceRibbonManager {
     mesh.receiveShadow = true;
     this.parentGroup.add(mesh);
 
-    this.fallingState = {
+    this.fallingSlices.push({
+      released: false,
       type: 'snapped',
       mesh,
       geom,
@@ -732,87 +676,90 @@ export class SliceRibbonManager {
       wallTopY: Math.max(0, failY - 0.5),
       grindId,
       thicknessMm: avgThick,
-      clingsToBlade: false,
-      clingDuration: 0,
-      peelTriggered: true,
+      film: null,
+      peelSeconds: 0,
       floorBaseY: Math.min(3, this.restingSlices.length) * 0.72,
       timer: 0
-    };
+    });
   }
 
   update(dt, bladeTipXMm, bladeTipYMm) {
-    if (!this.fallingState) return;
-    const fs = this.fallingState;
+    for (let i = this.fallingSlices.length - 1; i >= 0; i--) {
+      const fs = this.fallingSlices[i];
+      if (this._advanceSlice(fs, dt, bladeTipXMm, bladeTipYMm)) {
+        fs.chain.writeToGeometry(fs.geom);
+        this.fallingSlices.splice(i, 1);
+        if (fs.detail) {
+          fs.detail.update(fs.geom, fs.chain.cutLen, null, fs.flaw);
+          if (!fs.flaw) fs.detail.dispose();
+          else fs.mesh.userData.detail = fs.detail;
+        }
+        this._pushRestingSlice(fs.mesh);
+      }
+    }
+  }
+
+  _advanceSlice(fs, dt, bladeTipXMm, bladeTipYMm) {
     fs.timer += dt;
 
-    let adhScale = 0.0;
-    if (fs.type === 'success' && fs.clingsToBlade) {
-      if (fs.timer < fs.clingDuration) {
-        adhScale = 1.0;
-      } else {
-        // Capillary vacuum seal releases cleanly from top downward
-        adhScale = 0.0;
-        if (!fs.peelTriggered) {
-          fs.peelTriggered = true;
-          fs.chain.applyTipOverImpulse(1.8, 5);
-        }
-      }
+    if (fs.film?.count && !fs.released) {
+      fs.peelSeconds += dt;
+      const count = fs.film.count;
+      fs.film.peel(dt, fs.chain, bladeTipXMm, bladeTipYMm, fs.grindId);
+      fs.peel.remaining = fs.film.length;
+      fs.peel.seconds = fs.peelSeconds;
+      if (count > fs.film.count) this.onPeel?.(count - fs.film.count, fs.film.count === 0);
+      if (!fs.film.count) fs.chain.applyTipOverImpulse(1.3, 3);
     }
 
     fs.chain.solveStep(dt, {
-      anchoredRoot: false,
-      rootX: 0,
-      rootY: 0,
       wallX: fs.wallX,
       wallTopY: fs.wallTopY,
+      wallProfile: fs.wallProfile,
       bladeTipX: bladeTipXMm,
       bladeTipY: bladeTipYMm,
+      contactEnabled: !fs.released,
       grindId: fs.grindId,
-      adhesionScale: adhScale,
+      film: fs.film,
       floorBaseY: fs.floorBaseY
     });
 
-    fs.chain.writeToGeometry(fs.geom);
-
-    const canSettle = fs.timer > fs.clingDuration + 0.45;
+    if (fs.film?.count) return false;
+    const canSettle = fs.timer > fs.peelSeconds + 0.45;
     if (canSettle && fs.chain.isRestingOnFloor(fs.floorBaseY) && fs.chain.getMaxSpeed() < 3.5) {
-      this._pushRestingSlice(fs.mesh);
-      this.fallingState = null;
-    } else if (fs.timer > fs.clingDuration + 3.2) {
+      return true;
+    } else if (fs.timer > fs.peelSeconds + 3.2) {
       // Safety fallback: settle smoothly onto board surface before freezing
       for (let i = 0; i < fs.chain.count; i++) {
         fs.chain.y[i] = fs.floorBaseY + fs.chain.thick[i] * 0.5 + 0.06;
       }
-      fs.chain.writeToGeometry(fs.geom);
-      this._pushRestingSlice(fs.mesh);
-      this.fallingState = null;
+      return true;
     }
+    return false;
   }
 
   _pushRestingSlice(mesh) {
     this.restingSlices.push(mesh);
     while (this.restingSlices.length > 4) {
-      const oldest = this.restingSlices.shift();
-      this.parentGroup.remove(oldest);
-      oldest.geometry.dispose();
-      oldest.material.dispose();
+      this._disposeSlice(this.restingSlices.shift());
     }
   }
 
+  _disposeSlice(mesh) {
+    mesh.userData.detail?.dispose();
+    this.parentGroup.remove(mesh);
+    mesh.geometry.dispose();
+    mesh.material.dispose();
+  }
+
   clearAll() {
-    this.activeMesh.visible = false;
-    this.activeChain.reset();
-    if (this.fallingState) {
-      this.parentGroup.remove(this.fallingState.mesh);
-      this.fallingState.mesh.geometry.dispose();
-      this.fallingState.mesh.material.dispose();
-      this.fallingState = null;
+    this.resetActive();
+    for (const fs of this.fallingSlices) {
+      fs.detail?.dispose();
+      this._disposeSlice(fs.mesh);
     }
-    while (this.restingSlices.length > 0) {
-      const m = this.restingSlices.pop();
-      this.parentGroup.remove(m);
-      m.geometry.dispose();
-      m.material.dispose();
-    }
+    this.fallingSlices.length = 0;
+    for (const mesh of this.restingSlices) this._disposeSlice(mesh);
+    this.restingSlices.length = 0;
   }
 }

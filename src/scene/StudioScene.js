@@ -151,7 +151,7 @@ export class StudioScene {
     key.shadow.bias = -0.0004;
     this.scene.add(key);
 
-    // Gentle front choil fill light illuminating brushed steel in main view & 4x loupe
+    // Gentle front choil fill light illuminating brushed steel in main view & macro loupe
     const frontFill = new THREE.DirectionalLight(0xfffcf5, 0.72);
     frontFill.position.set(18, 28, 145);
     this.scene.add(frontFill);
@@ -328,7 +328,7 @@ export class StudioScene {
     };
   }
 
-  updateCameras(wallX, tipYMm) {
+  updateCameras(wallX, tipYMm, localWall = wallX) {
     const centerX = wallX + (POTATO_W_MM - wallX) * 0.20;
     const diff = centerX - this.camTarget.x;
     let cameraMoving = false;
@@ -348,9 +348,12 @@ export class StudioScene {
     this.mainCamera.position.set(this.camTarget.x + 9.5, 25.0, this.camDist);
     this.mainCamera.lookAt(this.camTarget.x + 1.5, 32.5, 0);
 
-    const focusY = Math.max(3.6, Math.min(POTATO_H_MM + 5.8, tipYMm + 0.8));
-    const focusX = wallX + 1.05;
-    const halfSpan = 3.2;
+    // Keep the crown and the hovering tip inside the circular loupe.
+    // Above the normal starting height, zoom out only as far as needed.
+    const lift = Math.max(0, tipYMm - POTATO_H_MM);
+    const halfSpan = 4 + Math.max(0, lift - 1.2) * 0.65;
+    const focusY = Math.max(3.6, Math.min(POTATO_H_MM, tipYMm) + 0.8 + 0.17 * lift);
+    const focusX = localWall + 2;
     this.macroCamera.left = -halfSpan;
     this.macroCamera.right = halfSpan;
     this.macroCamera.top = halfSpan;

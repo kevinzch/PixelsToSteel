@@ -130,7 +130,7 @@ export class SoundSynth {
    * Smoothly modulate persistent acoustic channels from live viscoelastic cutting telemetry.
    * Zero discrete bursts, zero high-frequency crisp clicks.
    */
-  updateCutting(speedMmS, suction = 0, resistance = 0, isCutting = false) {
+  updateCutting(speedMmS, suction = 0, resistance = 0, isCutting = false, thicknessMm = 1.25) {
     if (!this.enabled || !this.graphReady || !this.ctx) return;
     const t = this.ctx.currentTime;
 
@@ -144,8 +144,9 @@ export class SoundSynth {
     const spdNorm = Math.min(1, speedMmS / 48);
     const spdCurve = Math.pow(spdNorm, 0.85);
 
-    // Warm low-mid damp flesh shear (240Hz slow -> 620Hz fast)
-    const shearFreq = 240 + spdNorm * 380;
+    // Thicker material shifts the shear band down at the same speed.
+    const weight = Math.max(0, thicknessMm) / (Math.max(0, thicknessMm) + 1.9);
+    const shearFreq = (240 + spdNorm * 380) * (1.22 - 0.55 * weight);
     const shearVol = Math.min(0.24, 0.035 + spdCurve * 0.185);
     this.shearFilter.frequency.setTargetAtTime(shearFreq, t, 0.03);
     this.shearGain.gain.setTargetAtTime(shearVol, t, 0.025);
@@ -204,6 +205,26 @@ export class SoundSynth {
     osc.connect(lp).connect(gain).connect(ac.destination);
     osc.start(t);
     osc.stop(t + 0.10);
+  }
+
+  playPeel(rows, last) {
+    const ac = this.ctx;
+    if (!this.enabled || !this.pinkBuffer || !ac) return;
+    const t = ac.currentTime;
+    if (!last && t < (this.nextPeel || 0)) return;
+    this.nextPeel = t + 0.055;
+    const src = ac.createBufferSource();
+    src.buffer = this.pinkBuffer;
+    const filter = ac.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(last ? 920 : 680, t);
+    filter.frequency.exponentialRampToValueAtTime(310, t + 0.06);
+    const gain = ac.createGain();
+    gain.gain.setValueAtTime(0.001, t);
+    gain.gain.linearRampToValueAtTime(Math.min(0.095, 0.035 + rows*0.014), t + 0.007);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+    src.connect(filter).connect(gain).connect(ac.destination);
+    src.start(t, 0.4, 0.075);
   }
 
   playTear() {

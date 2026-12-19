@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>PixelsToSteel · 3D 厨刀研磨物理与切土豆模拟器</title>
+  <title>PixelsToSteel V2.1 · 3D 厨刀研磨物理与切土豆模拟器</title>
   <meta name="description" content="基于 Three.js 的刀截面正视（Choil-Shot）切土豆模拟器，还原全平磨淀粉液膜吸附、手抖断片力学与最薄切片极限挑战。" />
   <link rel="stylesheet" href="./src/style.css" />
 </head>
@@ -21,8 +21,8 @@
             </svg>
           </span>
           <div class="brand-text">
-            <h1 id="app-title">PixelsToSteel · 切土豆模拟器</h1>
-            <p class="subtitle">刀截面正视 · 拖动 ▽ 自由上下左右控制</p>
+            <h1 id="app-title">PixelsToSteel · 切土豆模拟器 V2.1</h1>
+            <p class="subtitle">刀截面正视 · 拖动 ▽ 控制切片 · 切入 8% 后回撤可续切</p>
           </div>
         </div>
 
@@ -59,7 +59,7 @@
             <span id="audio-icon">🔊</span>
             <span id="audio-label">音效开</span>
           </button>
-          <button id="btn-records" type="button" class="hud-btn hud-btn-records">
+          <button id="btn-records" type="button" class="hud-btn hud-btn-records" aria-label="查看最薄纪录">
             <span aria-hidden="true">🏆</span>
             <span>最薄纪录</span>
             <strong id="hud-best-value" class="mono-num">暂无</strong>
@@ -67,22 +67,50 @@
         </div>
 
         <aside id="telemetry-card" class="hud-panel telemetry-panel" aria-label="实时物理状态">
-          <div class="telemetry-row">
-            <span>薄片应变</span>
+          <div class="thickness-picker" role="group" aria-label="起切厚度，单位毫米">
+            <div class="telemetry-row"><span>起切厚度</span><span>mm</span></div>
+            <div class="thickness-options">
+              <button type="button" class="thickness-choice" data-mm="0.6">0.6</button>
+              <button type="button" class="thickness-choice" data-mm="1.2">1.2</button>
+              <button type="button" class="thickness-choice" data-mm="2.5">2.5</button>
+              <button type="button" class="thickness-choice" data-mm="5">5.0</button>
+            </div>
+          </div>
+          <div class="wet-picker" role="group" aria-label="切面湿润度">
+            <div class="telemetry-row">切面湿润度</div>
+            <div class="wet-options">
+              <button class="wet-choice" type="button" data-wet="0">干燥</button>
+              <button class="wet-choice" type="button" data-wet="0.5">微湿</button>
+              <button class="wet-choice" type="button" data-wet="1">湿润</button>
+            </div>
+          </div>
+          <div class="telemetry-row" title="切片中心线到两端连线的最大距离">
+            <span>弯曲量</span>
+            <strong id="telemetry-curve" class="mono-num">0.00 mm</strong>
+          </div>
+          <div class="telemetry-row" title="最严重处的永久损伤。回撤可卸载，已形成的裂纹仍保留。">
+            <span>局部损伤</span>
             <strong id="telemetry-stress-pct" class="mono-num">0%</strong>
           </div>
-          <div class="stress-track" aria-hidden="true">
-            <div id="stress-fill" class="stress-fill"></div>
+          <div id="damage-track" class="strip-track" aria-hidden="true" title="从片顶到切口，颜色越深表示局部损伤越重"></div>
+          <div class="telemetry-row">
+            <span>裂纹长度</span>
+            <strong id="telemetry-crack" class="mono-num">—</strong>
           </div>
           <div class="telemetry-row">
             <span>切削阻力</span>
             <strong id="telemetry-speed" class="mono-num">0%</strong>
           </div>
           <div class="telemetry-row">
-            <span>液膜吸附</span>
+            <span>贴附长度</span>
+            <strong id="telemetry-wet" class="mono-num">—</strong>
+          </div>
+          <div id="film-track" class="strip-track" aria-hidden="true" title="从片顶到切口，青色表示仍有液膜连接"></div>
+          <div class="telemetry-row secondary-row">
+            <span>吸附阻力</span>
             <strong id="telemetry-suction" class="mono-num">0%</strong>
           </div>
-          <div class="telemetry-row">
+          <div class="telemetry-row secondary-row">
             <span>切缝偏移</span>
             <strong id="telemetry-bend" class="mono-num">--</strong>
           </div>
@@ -90,20 +118,22 @@
       </div>
     </header>
 
-    <!-- Circular 4x Macro Optical Loupe -->
-    <section id="macro-loupe" aria-label="4倍刀尖微距放大镜">
+    <!-- Circular Macro Optical Loupe -->
+    <section id="macro-loupe" aria-label="刀尖微距放大镜">
       <canvas id="loupe-canvas"></canvas>
       <svg id="loupe-ruler" viewBox="0 0 100 100" aria-hidden="true"></svg>
       <div class="loupe-caption">
-        <span class="loupe-tag">4× 微距</span>
+        <span class="loupe-tag">微距</span>
         <strong id="loupe-readout" class="mono-num">1.25 mm</strong>
       </div>
     </section>
 
     <!-- Initial Drag Instruction Hint -->
     <div id="drag-hint" class="drag-hint">
-      按住画面任意处拖动 <strong>▽ 刀截面</strong> ↕↔ 感受不同研磨的切削阻力与防粘手感
+      选择起切厚度，<strong>向下拖动</strong>切片，左右微调厚度
     </div>
+
+    <div id="resume-hint" class="drag-hint hidden" role="status" aria-live="polite"></div>
 
     <!-- Floating Info Toast -->
     <div id="toast-banner" class="toast-banner" role="status" aria-live="polite"></div>
@@ -116,6 +146,7 @@
           <span id="result-badge" class="result-badge"></span>
         </div>
         <p id="result-desc"></p>
+        <p id="peel-summary"></p>
       </div>
       <button id="btn-next-cut" type="button" class="primary-btn">继续切下一片</button>
     </section>
@@ -124,10 +155,17 @@
     <footer id="bottom-bar">
       <div class="status-group">
         <span>刀尖距左壁: <strong id="footer-x" class="mono-num">1.25 mm</strong></span>
-        <span>剩余土豆宽: <strong id="footer-remain" class="mono-num">56.0 mm</strong></span>
+        <span>平均余宽: <strong id="footer-remain" class="mono-num">56.0 mm</strong></span>
         <span>状态: <strong id="footer-phase">悬停待命</strong></span>
       </div>
       <div class="action-group">
+        <label class="surface-mode">
+          <span>下一片</span>
+          <select class="hud-btn" id="surface-mode" aria-label="下一片切面处理">
+            <option value="auto">自动削平</option>
+            <option value="inherit">真实切面继承</option>
+          </select>
+        </label>
         <button id="btn-square-potato" type="button" class="hud-btn">削平切面</button>
         <button id="btn-new-potato" type="button" class="hud-btn">换新土豆</button>
       </div>
@@ -142,8 +180,8 @@
         </div>
         <div id="records-body" class="modal-body"></div>
         <div class="modal-footer">
-          <span class="muted-note">纪录本地保存 · 挑战稳定控速突破蝉翼极限</span>
-          <button id="btn-clear-records" type="button" class="danger-btn">重置纪录</button>
+          <span class="muted-note">按整片平均厚度排名 · 精确到 0.01 mm</span>
+          <button id="btn-clear-records" type="button" class="danger-btn">重置本版纪录</button>
         </div>
       </div>
     </div>

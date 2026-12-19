@@ -1,35 +1,21 @@
-import { GRIND_DEFS, POTATO_H_MM, POTATO_W_MM } from '../constants/grinds.js';
+import { GRIND_DEFS, POTATO_H_MM } from '../constants/grinds.js';
 
-function computePathStats(path) {
-  if (!path || path.length === 0) return { mean: 1, min: 1, max: 1, std: 0 };
-  let sum = 0;
-  let min = Infinity;
-  let max = -Infinity;
-  for (let i = 0; i < path.length; i++) {
-    const x = path[i].x;
-    sum += x;
-    if (x < min) min = x;
-    if (x > max) max = x;
-  }
-  const mean = sum / path.length;
-  let varSum = 0;
-  for (let i = 0; i < path.length; i++) {
-    const d = path[i].x - mean;
-    varSum += d * d;
-  }
-  return {
-    mean,
-    min,
-    max,
-    std: Math.sqrt(varSum / path.length)
-  };
-}
+import { flatSurface, FRONT_LIMIT, REFILL_AT, measure, sample, sliceBetween, worldX } from './SurfaceProfile.js';
+
+import { AttachedStrip, support, tearCapacity } from './PotatoMaterial.js';
+
+const PREVIEW_RATIO = 0.08;
 
 export class CutPhysicsEngine {
-  constructor() {
+  constructor({ autoSquare = true } = {}) {
+    this.autoSquare = autoSquare;
+    this.handReleased = false;
+    this.lastTrimMm = 0;
     this.grindId = 'flat';
+    this.strip = new AttachedStrip();
+    this.peakResistance = 0;
     this.wallX = 0;
-    this.phase = 'aiming'; // 'aiming' | 'cutting' | 'success' | 'snapped'
+    this.phase = 'aiming'; // aiming | cutting | paused | success | snapped
 
     // Physical blade tip position & velocity (mm, mm/s)
     this.tipXMm = 1.25;
@@ -46,11 +32,9 @@ export class CutPhysicsEngine {
     this.targetTipXMm = this.handXMm;
     this.targetTipYMm = this.handYMm;
 
-    this.cutPath = []; // { y, x } in local mm relative to wallX
+    this.cutPath = []; // { y, base, x } with x measured from the local surface.
     this.notchPath = null;
     this.minYReachedMm = POTATO_H_MM;
-    this.skinBiteTriggered = false;
-
     this.vDownMmS = 0;
     this.vLatMmS = 0;
     this.stress = 0;
@@ -67,8 +51,38 @@ export class CutPhysicsEngine {
     return GRIND_DEFS[this.grindId] || GRIND_DEFS.flat;
   }
 
+  // Reading the legacy scalar returns the mean for the camera and HUD.
+  // Assigning it explicitly initializes a flat face (e.g. replay fixtures).
+  get wallX() { return this._meanX; }
+  set wallX(x) { this._commit(flatSurface(x)); }
+
+  surfaceAt(y) {
+    return sample(this.surface, y);
+  }
+
+  get needsRefill() {
+    return this.surface.some(p => p.x >= REFILL_AT);
+  }
+
   get localXMm() {
-    return this.tipXMm - this.wallX;
+    return this.tipXMm - this.surfaceAt(this.tipYMm);
+  }
+
+  get inGroove() {
+    return this.phase === 'paused' ||
+      (this.phase === 'cutting' && this.tipYMm > this.minYReachedMm);
+  }
+
+  _commit(surface) {
+    this.surface = surface;
+    this._meanX = measure(surface).mean;
+  }
+
+  // Flatten to the furthest cut, accounting for discarded material.
+  squareFace() {
+    const path = this.notchPath ?? this.cutPath;
+    const edge = path.reduce((m, p) => Math.max(m, (p.base ?? this.wallX) + p.x), 0);
+    this.wallX = Math.max(edge, measure(this.surface).max);
   }
 
   get submergedDepthMm() {
@@ -78,7 +92,7 @@ export class CutPhysicsEngine {
 
   get avgCurrentThicknessMm() {
     if (this.cutPath.length === 0) return Math.max(0.1, this.localXMm);
-    return computePathStats(this.cutPath).mean;
+    return measure(this.cutPath).mean;
   }
 
   get handLagMm() {
@@ -87,13 +101,28 @@ export class CutPhysicsEngine {
 
   setGrind(grindId) {
     if (!GRIND_DEFS[grindId]) return;
+    if (this.phase === 'paused' || this.phase === 'cutting') return;
     this.grindId = grindId;
-    this.resetForNextCut(false);
+    return this.resetForNextCut(false);
+  }
+
+  canAimThickness(mm) {
+    return this.phase === 'aiming' && Number.isFinite(mm) && mm > 0.04 &&
+      this.surfaceAt(POTATO_H_MM) + mm <= FRONT_LIMIT;
+  }
+
+  aimThickness(mm) {
+    if (!this.canAimThickness(mm)) return false;
+    this.tipXMm = this.prevTipXMm = this.surfaceAt(POTATO_H_MM) + mm;
+    this.tipYMm = this.prevTipYMm = POTATO_H_MM + 4.8;
+    this.velXMmS = this.velYMmS = this.vDownMmS = this.vLatMmS = 0;
+    this.setTargetTip(this.tipXMm, this.tipYMm);
+    return true;
   }
 
   setTargetTip(xMm, yMm) {
-    const maxRight = POTATO_W_MM - 34; // Stay safely within sliceable plateau [wallX..22..24]
-    this.handXMm = Math.max(this.wallX - 14, Math.min(Math.max(this.wallX + 12, maxRight), xMm));
+    this.handReleased = false;
+    this.handXMm = Math.max(this.wallX - 14, Math.min(FRONT_LIMIT, xMm));
     // Allow slight follow-through below y = 0 so spring coupling cleanly finishes onto cutting board
     this.handYMm = Math.max(-14, Math.min(POTATO_H_MM + 14, yMm));
     this.targetTipXMm = this.handXMm;
@@ -101,8 +130,9 @@ export class CutPhysicsEngine {
   }
 
   releaseHand() {
+    this.handReleased = true;
     // When user lets go mid-cut, dense potato flesh grips the blade cleanly in place
-    if (this.phase === 'cutting' || this.phase === 'aiming') {
+    if (this.phase === 'cutting' || this.phase === 'aiming' || this.phase === 'paused') {
       this.handXMm = this.tipXMm;
       this.handYMm = Math.max(0, this.tipYMm);
       this.targetTipXMm = this.handXMm;
@@ -111,11 +141,23 @@ export class CutPhysicsEngine {
   }
 
   resetForNextCut(newPotato = false) {
-    if (newPotato || this.wallX >= 22) {
-      this.wallX = 0;
+    // Leave the completed profile intact during scoring and the result view.
+    // Both Next and a grind change enter here before positioning the next tip.
+    this.lastTrimMm = 0;
+    if (!newPotato && !this.needsRefill) {
+      const before = this.wallX;
+      if (this.phase === 'snapped') this.squareFace();
+      if (this.phase === 'success' && this.autoSquare) {
+        this.wallX = measure(this.surface).max;
+      }
+      this.lastTrimMm = Math.max(0, this.wallX - before);
     }
+    this.strip.reset();
+    this.peakResistance = 0;
+    const refill = newPotato || this.needsRefill;
+    if (refill) this.wallX = 0;
     this.phase = 'aiming';
-    this.tipXMm = this.wallX + 1.15;
+    this.tipXMm = this.surfaceAt(POTATO_H_MM) + 1.15;
     this.tipYMm = POTATO_H_MM + 4.8;
     this.prevTipXMm = this.tipXMm;
     this.prevTipYMm = this.tipYMm;
@@ -129,8 +171,6 @@ export class CutPhysicsEngine {
     this.cutPath = [];
     this.notchPath = null;
     this.minYReachedMm = POTATO_H_MM;
-    this.skinBiteTriggered = false;
-
     this.vDownMmS = 0;
     this.vLatMmS = 0;
     this.stress = 0;
@@ -139,56 +179,79 @@ export class CutPhysicsEngine {
     this.progress = 0;
     this.bendDeviationMm = 0;
     this.lastOutcome = null;
+    return refill;
   }
 
+  // Use the previous converged strip reaction in the motion solver. The
+  // same tick's solved positions drive the mesh, telemetry and next tick.
   step(dt, callbacks = {}) {
-    if (this.phase === 'success' || this.phase === 'snapped') return;
+    if (dt <= 0 || this.phase === 'success' || this.phase === 'snapped') return;
+    this._advance(dt, callbacks);
+    if (this.phase === 'cutting' || this.phase === 'paused') {
+      this.strip.solve(dt, this.cutPath, this.tipXMm, this.tipYMm, this.velYMmS, this.grindId, this.wallX);
+      if (this.strip.contact === 0) this.suction = 0;
+      if (!this.inGroove) this.peakResistance = Math.max(this.peakResistance, this.resistance);
+    }
+  }
+
+  _advance(dt, callbacks) {
 
     const cfg = this.grindDef.physics;
     this.prevTipXMm = this.tipXMm;
     this.prevTipYMm = this.tipYMm;
 
-    // ---------------------------------------------------------
-    // PHASE 1: AIMING IN FREE AIR (Crisp 1:1 responsive feel)
-    // ---------------------------------------------------------
-    if (this.phase === 'aiming') {
-      const airAlpha = 1 - Math.exp(-dt / 0.016);
-      const clampedHandY = Math.max(0, this.handYMm);
-      const nextX = this.tipXMm + (this.handXMm - this.tipXMm) * airAlpha;
-      const nextY = this.tipYMm + (clampedHandY - this.tipYMm) * airAlpha;
-
-      this.velXMmS = (nextX - this.tipXMm) / Math.max(dt, 1e-4);
-      this.velYMmS = (nextY - this.tipYMm) / Math.max(dt, 1e-4);
-      this.tipXMm = nextX;
-      this.tipYMm = nextY;
-
-      const localX = this.tipXMm - this.wallX;
-      const prevLocalX = this.prevTipXMm - this.wallX;
-
-      this.vDownMmS = Math.max(0, -this.velYMmS);
-      this.vLatMmS = Math.abs(this.velXMmS);
-      this.resistance = 0;
-      this.suction = 0;
-
-      // Solid side-wall collision when blade is in empty left air below potato top
-      if (this.tipYMm < POTATO_H_MM - 1.2 && prevLocalX <= 0.04 && localX > 0.02) {
-        this.tipXMm = this.wallX;
-        this.handXMm = Math.min(this.handXMm, this.wallX);
-        this.velXMmS = 0;
-      } else if (this.tipYMm < POTATO_H_MM && this.prevTipYMm >= POTATO_H_MM && localX > 0.04) {
+    // A paused attempt owns one slot. A downward drag re-enters it
+    // without a second skin event, attempt or new sample of the old cut.
+    if (this.phase === 'paused') {
+      const oldY = this.tipYMm;
+      this.tipYMm += (this.handYMm - oldY) * (1 - Math.exp(-dt / 0.016));
+      this.velYMmS = (this.tipYMm - oldY) / dt;
+      if (this.tipYMm <= POTATO_H_MM && this.handYMm < POTATO_H_MM) {
         this.phase = 'cutting';
-        this.cutPath = [
-          { y: POTATO_H_MM, x: localX },
-          { y: this.tipYMm, x: localX }
-        ];
-        this.minYReachedMm = this.tipYMm;
-        this.stress = 0;
-        if (!this.skinBiteTriggered) {
-          this.skinBiteTriggered = true;
-          if (callbacks.onSkinBite) callbacks.onSkinBite();
-        }
+        this.tipYMm = POTATO_H_MM;
+        this.velYMmS = 0;
       }
       return;
+    }
+
+    if (this.phase === 'aiming') {
+      const airTime = 0.016;
+      const alpha = 1 - Math.exp(-dt / airTime);
+      const goalY = Math.max(0, this.handYMm);
+      const nextY = this.tipYMm + (goalY - this.tipYMm) * alpha;
+      const dx = this.handXMm - this.tipXMm;
+      const crossesTop = this.tipYMm >= POTATO_H_MM && nextY < POTATO_H_MM;
+      // Both coordinates use the same exponential blend. Evaluate x at the
+      // actual top crossing, not at the end of a possibly very long drag.
+      const hitAlpha = crossesTop ? (this.tipYMm - POTATO_H_MM) / (this.tipYMm - goalY) : 0;
+      const hitX = this.tipXMm + dx * hitAlpha;
+
+      if (!crossesTop || hitX <= this.surfaceAt(POTATO_H_MM) + 0.04) {
+        // Below the top, entry from outside is blocked along the entire side.
+        const nextX = this.tipXMm + dx * alpha;
+        this.tipXMm = nextY < POTATO_H_MM ? Math.min(nextX, this.surfaceAt(nextY)) : nextX;
+        this.tipYMm = nextY;
+        this.velXMmS = (this.tipXMm - this.prevTipXMm) / dt;
+        this.velYMmS = (this.tipYMm - this.prevTipYMm) / dt;
+        this.vDownMmS = Math.max(0, -this.velYMmS);
+        this.vLatMmS = Math.abs(this.velXMmS);
+        this.resistance = 0;
+        this.suction = 0;
+        return;
+      }
+
+      // Air smoothing is a cursor mapping, not incoming physical momentum.
+      // Start material integration at contact with only the unused time.
+      dt = Math.max(0, dt + airTime * Math.log1p(-hitAlpha));
+      this.phase = 'cutting';
+      this.tipXMm = hitX;
+      this.prevTipYMm = this.tipYMm = POTATO_H_MM;
+      this.velXMmS = this.velYMmS = this.vDownMmS = this.vLatMmS = 0;
+      const base = this.surfaceAt(POTATO_H_MM);
+      this.cutPath = [{ y: POTATO_H_MM, base, x: hitX - base }];
+      this.minYReachedMm = POTATO_H_MM;
+      this.stress = 0;
+      callbacks.onSkinBite?.();
     }
 
     // ---------------------------------------------------------
@@ -203,7 +266,12 @@ export class CutPhysicsEngine {
     if (this.grindId === 'widebevel' && curProgress >= cfg.postShinogiDepthRatio) {
       activeSuctionScale = cfg.postShinogiSuctionScale;
     }
-    this.suction = baseSuctionCurve * activeSuctionScale;
+    const thickness = Math.max(0.04, this.localXMm);
+    const body = support(thickness);
+    const contact = this.strip.wetContact;
+    this.suction = baseSuctionCurve * activeSuctionScale * contact;
+    const reaction = this.strip.length > 0 ? this.strip.reaction : body;
+    const backing = 0.62 * body + 0.38 * reaction;
 
     // 1. Vertical Viscoelastic Cutting Resistance
     // Initial skin cortex bite (0..3mm), smooth breakthrough near board (final 2mm)
@@ -220,14 +288,17 @@ export class CutPhysicsEngine {
       wedgeMult *= 0.65; // Noticeable tactile release past Shinogi crease!
     }
     const fWedge = 105 * wedgeMult * endBreakthrough;
-    const fYieldY = fCleave + fWedge;
+    // Support of the uncut root and work spent bending the connected strip
+    // both oppose actual motion. The existing slit has no new failure cost.
+    const fYieldY = this.inGroove ? 0 : (fCleave + fWedge) * (0.50 + 1.48 * backing)
+      + 100 * backing * curProgress * endBreakthrough;
 
     // Virtual hand spring force (N-equivalent)
     const K_HAND_Y = 390;
     const fDriveY = K_HAND_Y * (this.handYMm - this.tipYMm);
 
     // Viscoelastic starch damping (Full Flat feels distinctly heavier/stickier deep down)
-    const cViscY = 14 + 34 * this.suction;
+    const cViscY = 11 + 15 * this.suction + (this.inGroove ? 3 : 55 * backing);
 
     let fNetY = 0;
     let cEffY = cViscY;
@@ -249,6 +320,38 @@ export class CutPhysicsEngine {
     if (Math.abs(fNetY) < 1 && Math.abs(this.velYMmS) < 0.4) this.velYMmS = 0;
     this.tipYMm = Math.max(0, Math.min(POTATO_H_MM + 12, this.tipYMm + this.velYMmS * dt));
 
+    if (this.tipYMm >= POTATO_H_MM && this.handYMm >= POTATO_H_MM) {
+      const keep = this.progress >= PREVIEW_RATIO;
+      this.phase = keep ? 'paused' : 'aiming';
+      this.tipXMm = worldX(this.cutPath, POTATO_H_MM);
+      this.velXMmS = this.velYMmS = this.vDownMmS = this.vLatMmS = 0;
+      this.stress = this.resistance = this.bendDeviationMm = this.suction = 0;
+      this.fragility = 1;
+      if (!keep) {
+        this.strip.reset();
+        this.peakResistance = 0;
+        this.cutPath = [];
+        this.minYReachedMm = POTATO_H_MM;
+        this.progress = 0;
+      }
+      callbacks.onWithdraw?.(keep);
+      return;
+    }
+
+    // While travelling through a pre-existing cut, constrain the tip to
+    // that path and never relocate the connected root or accrue new damage.
+    if (this.tipYMm > this.minYReachedMm || this.prevTipYMm > this.minYReachedMm) {
+      if (this.tipYMm <= this.minYReachedMm) {
+        this.tipYMm = this.minYReachedMm;
+        this.velYMmS = 0;
+      }
+      this.tipXMm = worldX(this.cutPath, this.tipYMm);
+      this.velXMmS = this.vDownMmS = this.vLatMmS = this.bendDeviationMm = 0;
+      this.stress = Math.max(0, this.stress - 0.44 * dt);
+      this.resistance = Math.min(1, cViscY * Math.abs(this.velYMmS) / 3500);
+      return;
+    }
+
     // 2. Lateral Kerf Viscoelastic Cushioning + Single-Bevel/Convex Asymmetric Steering
     const K_HAND_X = 215;
     const cLat = 26 + 40 * Math.min(1, curProgress * 1.35);
@@ -257,7 +360,7 @@ export class CutPhysicsEngine {
     const fSteerX = -(cfg.steerLeftPerMmY + cfg.wedgePushLeftPerMmY) * instDownSpd * cLat * 1.15;
 
     this.velXMmS = (this.velXMmS + (fHandX + fSteerX) * dt) / (1 + cLat * dt);
-    this.tipXMm += this.velXMmS * dt;
+    this.tipXMm = Math.min(FRONT_LIMIT, this.tipXMm + this.velXMmS * dt);
 
     // Smooth derivative telemetry (35ms filter)
     const vAlpha = 1 - Math.exp(-dt / 0.035);
@@ -268,23 +371,14 @@ export class CutPhysicsEngine {
     const rawRes =
       (fYieldY + cViscY * Math.min(60, this.vDownMmS) * 0.35 + Math.abs(this.handYMm - this.tipYMm) * 45) /
       1250;
-    this.resistance = Math.max(0, Math.min(1, rawRes));
+    // Smoothly compress only high readings. Fast strokes should retain
+    // differences in impedance even when the cursor runs far ahead.
+    const excess = Math.max(0, rawRes - 0.6);
+    this.resistance = Math.min(0.6, rawRes) + 0.4 * excess / (0.4 + excess);
 
-    // Pull completely back out above top surface during initial skin entry
-    if (this.tipYMm >= POTATO_H_MM && this.progress < 0.08) {
-      this.phase = 'aiming';
-      this.cutPath = [];
-      this.progress = 0;
-      this.stress = 0;
-      this.resistance = 0;
-      this.bendDeviationMm = 0;
-      this.skinBiteTriggered = false;
-      return;
-    }
-
-    const localX = this.tipXMm - this.wallX;
-    this.progress = Math.max(0, Math.min(1, (POTATO_H_MM - this.tipYMm) / POTATO_H_MM));
+    const localX = this.localXMm;
     this.minYReachedMm = Math.min(this.minYReachedMm, this.tipYMm);
+    this.progress = (POTATO_H_MM - this.minYReachedMm) / POTATO_H_MM;
 
     // Failure Mode 1: Drifted/steered LEFT past x <= 0.035 -> exited left face into air
     if (localX <= 0.035) {
@@ -304,116 +398,67 @@ export class CutPhysicsEngine {
       return;
     }
 
-    // Record monotonic kerf trajectory
-    const lastPt = this.cutPath[this.cutPath.length - 1];
-    if (this.tipYMm < lastPt.y - 0.14) {
-      this.cutPath.push({ y: this.tipYMm, x: localX });
+    // Only new material contributes samples. No duplicates from a stationary
+    // pointer or from travelling back through an existing groove.
+    const lastPt = this.cutPath.at(-1);
+    if (this.tipYMm < lastPt.y - 1e-6) {
+      this.cutPath.push({ y: this.tipYMm, base: this.surfaceAt(this.tipYMm), x: localX });
     }
 
-    const stats = computePathStats(this.cutPath);
-    const avgX = Math.max(0.12, stats.mean);
     const curX = Math.max(0.12, localX);
 
-    // Failure Mode 4: Pulling blade noticeably upward mid-cut tears wet adhered thin slice
-    const pullUpMm = this.tipYMm - this.minYReachedMm;
-    if (pullUpMm > cfg.maxPullUpMm && this.progress > 0.20 && avgX < 2.2) {
-      this._triggerFail(
-        '回提粘连撕裂！',
-        `湿润淀粉水膜将 ${avgX.toFixed(2)} mm 薄片吸附在${this.grindDef.shortName}左刀面上，中途向上回拉（${pullUpMm.toFixed(1)} mm）将薄片拉扯撕裂。`,
-        callbacks
-      );
-      return;
-    }
-
-    // Measure lateral kerf bend relative to upper kerf slot
+    // Compare physical positions at uniform heights, independent of the
+    // pointer sampling rate and of undulations in the previous surface.
     let refSum = 0;
     let refCount = 0;
-    for (let i = 0; i < this.cutPath.length; i++) {
-      const p = this.cutPath[i];
-      if (p.y >= this.tipYMm + 2.5 && p.y <= this.tipYMm + 14) {
-        refSum += p.x;
-        refCount++;
-      }
+    for (let y = this.tipYMm + 2.5; y <= Math.min(POTATO_H_MM, this.tipYMm + 14); y += 0.5) {
+      refSum += worldX(this.cutPath, y);
+      refCount++;
     }
-    const refX = refCount > 0 ? refSum / refCount : this.cutPath[0].x;
-    this.bendDeviationMm = Math.abs(localX - refX);
+    const refX = refCount ? refSum / refCount : worldX(this.cutPath, POTATO_H_MM);
+    this.bendDeviationMm = Math.abs(this.tipXMm - refX);
 
     // Resilient raw-potato toughness factor (much less brittle than before)
-    this.fragility = Math.pow(1.0 / curX, 1.12);
-
-    let strainRate = 0;
-    let dominantTag = '薄片柔韧撕裂！';
-    let dominantReason = '';
-    let maxRate = 0;
-
-    const addStrain = (rate, tag, msg) => {
-      if (rate > 0) {
-        strainRate += rate;
-        if (rate > maxRate) {
-          maxRate = rate;
-          dominantTag = tag;
-          dominantReason = msg;
-        }
-      }
-    };
+    const weak = this.strip.weakMm || curX;
+    const capacity = tearCapacity(0.55 * curX + 0.45 * weak);
+    this.fragility = 1 / capacity;
 
     // Failure Mode 2: Sustained lateral prying / kerf bending beyond viscoelastic yield
     let tolScale = cfg.bendToleranceScale;
     if (this.grindId === 'sgrind' && this.progress > cfg.bottomBendStartRatio) {
       tolScale = cfg.bottomBendToleranceScale;
     }
-    const allowableBend = (0.42 + 0.24 * Math.min(3.5, avgX)) * tolScale;
-    if (this.progress > 0.10 && this.bendDeviationMm > allowableBend) {
-      const excess = this.bendDeviationMm - allowableBend;
-      addStrain(
-        excess * (1.35 + 0.95 / Math.max(avgX, 0.28)) * 2.1,
-        '横向掰扯撕裂！',
-        `刀身在切缝内横向偏移过大（${this.bendDeviationMm.toFixed(2)} mm），超出了 ${avgX.toFixed(2)} mm 生土豆片的弯曲韧性极限。`
-      );
-    }
-
-    // Sustained lateral torque from hand yanking sideways against kerf wall
+    // Bending and lateral pull spend the same local strain budget. A
+    // compliant slice can curve safely but carries less transverse load.
+    const allowableBend = (0.29 + 0.42 * capacity) * tolScale;
     const lateralPullMm = Math.abs(this.handXMm - this.tipXMm);
-    const allowablePull = (2.8 + 0.9 * Math.min(3.0, avgX)) * tolScale;
-    if (this.progress > 0.12 && lateralPullMm > allowablePull && avgX < 1.9) {
-      addStrain(
-        (lateralPullMm - allowablePull) * 0.36 * this.fragility,
-        '侧向硬掰撕裂！',
-        `切入过程中手部持续横向用力掰动，薄片根部超过韧性极限发生撕裂。`
-      );
-    }
+    const allowablePull = (2.1 + 1.55 * capacity) * tolScale;
+    const bending = this.bendDeviationMm / allowableBend;
+    const pulling = lateralPullMm / allowablePull;
+    const utilization = this.strip.strain + Math.hypot(bending, pulling * 0.85);
+    const bendRate = this.progress > 0.10
+      ? Math.max(0, utilization - 1) * 2.15 / Math.sqrt(capacity) : 0;
 
-    // Failure Mode 3: Excessive speed drag / Hollow shoulder wedging on thin slices
-    let safeMaxSpeed = cfg.maxSpeedMmS;
+    // Fast drags contribute continuously, without thickness cutoffs.
+    let speedLimit = cfg.maxSpeedMmS;
     if (this.grindId === 'hollow' && this.progress > cfg.shoulderDepthRatio) {
-      const shoulderT = Math.min(1, (this.progress - cfg.shoulderDepthRatio) / 0.26);
-      safeMaxSpeed = cfg.maxSpeedMmS - shoulderT * (cfg.maxSpeedMmS - cfg.shoulderMinSpeedMmS);
-      if (this.vDownMmS > safeMaxSpeed && avgX < 2.4) {
-        const overSpd = this.vDownMmS - safeMaxSpeed;
-        addStrain(
-          overSpd * (0.35 + 0.75 * shoulderT) * this.fragility * 0.015,
-          '凹磨上肩挤压撕裂！',
-          `切入超过 62% 深度后凹磨厚上肩阻力骤增，强行快压（${Math.round(this.vDownMmS)} mm/s）挤压撕裂了薄片，深切阶段需放缓稳压。`
-        );
-      }
-    } else if (this.vDownMmS > safeMaxSpeed && avgX < 2.2) {
-      const overSpd = this.vDownMmS - safeMaxSpeed;
-      addStrain(
-        overSpd * Math.max(0.20, this.suction) * this.fragility * 0.012,
-        '液膜拖拽撕裂！',
-        `下切过急（${Math.round(this.vDownMmS)} mm/s）：${this.grindDef.shortName}湿润淀粉粘滞拖拽将 ${avgX.toFixed(2)} mm 薄片拉扯撕裂。`
-      );
+      const blend = Math.min(1, (this.progress - cfg.shoulderDepthRatio) / 0.26);
+      speedLimit += blend * (cfg.shoulderMinSpeedMmS - speedLimit);
     }
-
-    // Viscoelastic relaxation when hand steadies
-    if (strainRate < 0.05) {
-      this.stress = Math.max(0, this.stress - 0.44 * dt);
-    } else {
-      this.stress = Math.min(1.05, this.stress + strainRate * dt);
-    }
-
-    if (this.stress >= 1.0) {
-      this._triggerFail(dominantTag, dominantReason, callbacks);
+    const overspeed = Math.max(0, this.vDownMmS - speedLimit);
+    const drag = 0.24 + 0.64 * this.suction + 0.5 * this.strip.strain;
+    const speedRate = overspeed * drag * this.fragility * 0.012;
+    const loaded = !this.handReleased && (lateralPullMm > 0.04 || Math.abs(this.handYMm - this.tipYMm) > 0.1
+      || this.vDownMmS > 1);
+    const rate = loaded ? bendRate + speedRate : 0;
+    // Recoverable stress drives the short-lived load response only.
+    this.stress = rate < 0.05 ? Math.max(0, this.stress - 0.44 * dt)
+      : Math.min(1, this.stress + rate * dt);
+    const damage = this.strip.damage;
+    if (loaded && damage.advance(dt, this.cutPath, this.strip, bendRate, speedRate, this.tipXMm - refX)) {
+      const tag = bendRate >= speedRate ? '局部弯折撕裂' : '快速拖动导致撕裂';
+      this._triggerFail(tag, '裂纹在距顶部 ' + damage.depth.toFixed(1) +
+        ' mm 处贯穿，局部厚度 ' + damage.width.toFixed(2) + ' mm。', callbacks, damage.depth);
       return;
     }
 
@@ -423,6 +468,7 @@ export class CutPhysicsEngine {
   }
 
   _triggerSuccess(callbacks) {
+    this.peakResistance = Math.max(this.peakResistance, this.resistance);
     this.phase = 'success';
     this.tipYMm = 0;
     this.handYMm = 0;
@@ -432,42 +478,74 @@ export class CutPhysicsEngine {
     this.progress = 1;
     this.vDownMmS = 0;
     this.vLatMmS = 0;
-    this.resistance = 0;
+    this.suction = this.resistance = 0;
 
-    const stats = computePathStats(this.cutPath);
-    const effectiveMm =
-      stats.max - stats.min > 0.85 ? 0.45 * stats.mean + 0.55 * stats.max : stats.mean;
-
-    const achievedMm = Math.max(0.08, effectiveMm);
     const prevWallX = this.wallX;
-    const completedPath = this.cutPath.slice();
-    const cfg = this.grindDef.physics;
-
-    this.wallX = Math.min(22, this.wallX + achievedMm);
+    const previous = this.surface;
+    const next = this.cutPath.map(({ y, x, base }) => ({ y, x: (base ?? this.surfaceAt(y)) + x }));
+    if (next.at(-1).y > 0) next.push({ y: 0, x: next.at(-1).x });
+    const completedPath = sliceBetween(previous, next);
+    // A narrow ridge can lie completely between two captured samples.
+    const crossing = completedPath.findIndex(p => p.x <= 0);
+    if (crossing >= 0) {
+      this.cutPath = completedPath.slice(0, crossing + 1);
+      const last = this.cutPath.at(-1);
+      last.x = 0;
+      this.tipYMm = last.y;
+      this.tipXMm = last.base;
+      this.progress = (POTATO_H_MM - last.y) / POTATO_H_MM;
+      this._triggerFail('切片中途断开', '切面与上一片留下的凹凸相交。', callbacks);
+      return;
+    }
+    this.cutPath = completedPath;
+    this.minYReachedMm = 0;
+    const stats = measure(completedPath);
+    const achievedMm = stats.mean;
+    this._commit(next);
+    this.strip.solve(1 / 120, completedPath, this.tipXMm, 0, 0, this.grindId, prevWallX);
 
     this.lastOutcome = {
       type: 'success',
       grindId: this.grindId,
       prevWallX,
       achievedMm,
+      peakBendMm: this.strip.peakBendMm,
+      peakResistance: this.peakResistance,
       uniformityMm: stats.std,
-      clingsToBlade: cfg.clingMaxMm > 0 && achievedMm <= cfg.clingMaxMm,
-      clingDuration: cfg.clingDuration,
+      minMm: stats.min,
+      maxMm: stats.max,
+      bondedMm: this.strip.film.length,
+      damage: this.strip.damage.peak,
+      crackMm: this.strip.damage.width * this.strip.damage.crack,
       path: completedPath
     };
 
     if (callbacks.onSuccess) callbacks.onSuccess(this.lastOutcome);
   }
 
-  _triggerFail(tag, reason, callbacks) {
+  _triggerFail(tag, reason, callbacks, fractureDepth = null) {
     this.phase = 'snapped';
     this.velXMmS = 0;
     this.velYMmS = 0;
     this.vDownMmS = 0;
     this.vLatMmS = 0;
-    this.resistance = 0;
+    this.suction = this.resistance = 0;
     this.notchPath = this.cutPath.slice();
-    const avgX = computePathStats(this.cutPath).mean;
+    if (this.tipYMm < this.notchPath.at(-1).y) {
+      this.notchPath.push({ y: this.tipYMm, base: this.surfaceAt(this.tipYMm), x: Math.max(0, this.localXMm) });
+    }
+    if (this.notchPath.length > 1) {
+      this.strip.solve(1 / 120, this.notchPath, this.tipXMm, this.tipYMm, 0, this.grindId, this.wallX);
+    }
+    // Keep the entire cut as the notch for trimming. Only the material
+    // between the crown and the failed section falls away.
+    let fragment = this.notchPath;
+    if (fractureDepth !== null) {
+      const y = POTATO_H_MM - fractureDepth;
+      fragment = this.notchPath.filter(p => p.y > y);
+      fragment.push({ y, base: this.surfaceAt(y), x: sample(this.notchPath,y) });
+    }
+    const avgX = measure(fragment).mean;
 
     this.lastOutcome = {
       type: 'snapped',
@@ -476,6 +554,7 @@ export class CutPhysicsEngine {
       reason,
       progress: this.progress,
       avgEntryMm: avgX,
+      fractureDepth, fragment,
       notchPath: this.notchPath
     };
 

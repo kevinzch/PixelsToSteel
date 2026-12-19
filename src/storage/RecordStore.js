@@ -1,6 +1,9 @@
 import { GRIND_ORDER } from '../constants/grinds.js';
 
-const STORAGE_KEY = 'pixels_to_steel_records_v1';
+const STORAGE_KEY = 'pixels_to_steel_records_v2';
+const LEGACY_KEY = 'pixels_to_steel_records_v1';
+const validMm = n => Number.isFinite(n) && n > 0;
+const validCount = n => Number.isSafeInteger(n) && n >= 0;
 
 function createEmptyStore() {
   const store = {};
@@ -12,33 +15,45 @@ function createEmptyStore() {
 
 export class RecordStore {
   constructor() {
-    this.data = this._load();
+    this.data = this._load(STORAGE_KEY);
+    this.legacy = this._load(LEGACY_KEY);
+    this.persistent = true;
   }
 
-  _load() {
+  _load(storageKey) {
+    const store = createEmptyStore();
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          const base = createEmptyStore();
-          for (const key of Object.keys(base)) {
-            if (parsed[key] && typeof parsed[key] === 'object') {
-              base[key] = { ...base[key], ...parsed[key] };
-              if (!Array.isArray(base[key].topHistory)) base[key].topHistory = [];
-            }
+      const raw = JSON.parse(localStorage.getItem(storageKey));
+      for (const id of GRIND_ORDER) {
+        const saved = raw?.[id];
+        if (!saved || typeof saved !== 'object') continue;
+        const row = store[id];
+        if (validMm(saved.bestMm)) {
+          row.bestMm = saved.bestMm;
+          if (Number.isFinite(saved.bestUniformityMm) && saved.bestUniformityMm >= 0) {
+            row.bestUniformityMm = saved.bestUniformityMm;
           }
-          return base;
+        }
+        if (validCount(saved.attemptCount)) row.attemptCount = saved.attemptCount;
+        if (validCount(saved.successCount)) row.successCount = Math.min(row.attemptCount, saved.successCount);
+        if (Array.isArray(saved.topHistory)) {
+          row.topHistory = saved.topHistory.filter(item => validMm(item?.mm))
+            .sort((a, b) => a.mm - b.mm).slice(0, 5);
         }
       }
-    } catch (_) {}
-    return createEmptyStore();
+    } catch (_) {
+      // A blocked or malformed store should not keep the game from starting.
+    }
+    return store;
   }
 
   _save() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(this.data));
-    } catch (_) {}
+      this.persistent = true;
+    } catch (_) {
+      this.persistent = false;
+    }
   }
 
   getGrindRecord(grindId = 'flat') {
@@ -69,6 +84,8 @@ export class RecordStore {
     rec.attemptCount += 1;
     rec.successCount += 1;
 
+    // Rank at the same resolution players see. Never round material geometry.
+    thicknessMm = Number(thicknessMm.toFixed(2));
     let isNewBest = false;
     if (rec.bestMm === null || thicknessMm < rec.bestMm) {
       rec.bestMm = thicknessMm;

@@ -1,31 +1,14 @@
 import * as THREE from 'three';
 import { POTATO_H_MM, POTATO_W_MM } from '../constants/grinds.js';
 
+import { sample, worldX, FRONT_LIMIT } from '../physics/SurfaceProfile.js';
+
 const NY = 60;
 const NZ = 32;
 const NU_FRONT = 18;
 const NU_TOP = 14;
 const BODY_DEPTH_MM = 52;
 const X_SHOULDER = 24.5; // Fixed world X where flat top/bottom tangent-join the plump right ovoid nose
-
-function samplePathXAt(path, yMm) {
-  if (!path || path.length === 0) return 0;
-  const topPt = path[0];
-  const botPt = path[path.length - 1];
-  if (yMm > topPt.y) return topPt.x;
-  if (yMm < botPt.y) return 0;
-  for (let i = 0; i < path.length - 1; i++) {
-    const p0 = path[i];
-    const p1 = path[i + 1];
-    if (p0.y >= yMm && p1.y <= yMm) {
-      const span = p0.y - p1.y;
-      if (span < 1e-4) return p1.x;
-      const u = (p0.y - yMm) / span;
-      return p0.x + (p1.x - p0.x) * u;
-    }
-  }
-  return botPt.x;
-}
 
 /**
  * Fixed world-space potato cross-section contour (100% independent of wallX or cutPath).
@@ -72,6 +55,12 @@ function sampleOrganicDisplacement(phiNorm, uz) {
 export class PotatoMesh {
   constructor(fleshMaps, skinMaps) {
     this.group = new THREE.Group();
+    // Show the exposed seam even when the attached slice springs back.
+    this.seam = new THREE.Line(new THREE.BufferGeometry(),
+      new THREE.LineBasicMaterial({ color: 0x996428, transparent: true, opacity: 0.85 }));
+    this.seam.visible = false;
+    this.seam.frustumCulled = false;
+    this.group.add(this.seam);
     this.halfZ = 18;
     this.rearZ = this.halfZ - BODY_DEPTH_MM;
     this.skinThickMm = 0.95;
@@ -431,7 +420,7 @@ export class PotatoMesh {
     this.group.add(mesh);
   }
 
-  updateCutProfile(wallX, activePath, notchPath) {
+  updateCutProfile(wallX, activePath, notchPath, surface = null, showSeam = false) {
     const path = activePath && activePath.length > 1 ? activePath : notchPath;
     const minCutY = path && path.length > 1 ? path[path.length - 1].y : POTATO_H_MM + 1;
 
@@ -445,9 +434,24 @@ export class PotatoMesh {
     const lCols = NZ + 1;
 
     const getLeftCutXAtY = (y) => {
-      const ko = path && y >= minCutY - 0.05 ? Math.max(0, samplePathXAt(path, y)) : 0;
-      return Math.min(X_SHOULDER - 0.4, wallX + ko);
+      const x = y >= minCutY ? worldX(path, y, wallX) : sample(surface, y, 'x', wallX);
+      return Math.min(FRONT_LIMIT, x);
     };
+
+    this.seam.visible = showSeam && !!activePath && activePath.length > 1;
+    if (this.seam.visible) {
+      const geometry = this.seam.geometry;
+      const count = activePath.length;
+      if (!geometry.attributes.position || geometry.attributes.position.count < count) {
+        geometry.dispose();
+        geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6 * count), 3));
+      }
+      activePath.forEach((p, i) => {
+        geometry.attributes.position.setXYZ(i, (p.base ?? wallX) + p.x, p.y, this.halfZ + 0.16);
+      });
+      geometry.attributes.position.needsUpdate = true;
+      geometry.setDrawRange(0, count);
+    }
 
     const topLeftX = getLeftCutXAtY(POTATO_H_MM);
     const botLeftX = getLeftCutXAtY(0);
@@ -545,5 +549,10 @@ export class PotatoMesh {
     this.topCapGeom.computeVertexNormals();
     this.leftGeom.computeVertexNormals();
     this.backGeom.computeVertexNormals();
+    // Refresh bounds after editing vertices in place, including after a refill.
+    for (const geom of [this.frontGeom, this.leftGeom, this.backGeom,
+      this.topCapGeom, this.topRimGeom, this.botRimGeom]) {
+      geom.computeBoundingSphere();
+    }
   }
 }
